@@ -5347,6 +5347,52 @@ test('HttpCookie connections go through fetch, never a WebSocket on port 80', as
   }
 });
 
+test('HttpCookie browser redirects expose an image Location with importable pixels', async () => {
+  const gif = new Uint8Array([
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+    0x02, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00,
+    0xff, 0x00, 0x00, 0x00, 0xff, 0x00,
+    0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00,
+    0x01, 0x01, 0xd2, 0x00, 0x3b,
+  ]);
+  const engine = new DirectorEngine();
+  engine.addScriptMember('Loop', 'score', 'on exitFrame me\nend\n');
+  engine.boot();
+  const num = engine.createNamedMember('interstitial-test', 'bitmap', 1);
+  const ref = new LMemberRef(num & 0xffff, 'interstitial-test', 'bitmap', num >> 16, engine);
+  const origFetch = globalThis.fetch;
+  const redirects: (RequestRedirect | undefined)[] = [];
+  globalThis.fetch = async (_url, init) => {
+    redirects.push(init?.redirect);
+    if (init?.redirect === 'manual') {
+      return { status: 0, statusText: '', type: 'opaqueredirect', ok: false,
+        headers: new Headers(), arrayBuffer: async () => new ArrayBuffer(0) } as Response;
+    }
+    return new Response(gif, { status: 200, statusText: 'OK', headers: { 'Content-Type': 'image/gif' } });
+  };
+  try {
+    const { cookie, mu } = cookieHarness(engine);
+    engine.xtraMethod(mu, 'connecttonetserver', ['*', '*', 'localhost', 8080, 'HTTP_CLASS', 1]);
+    await new Promise((r) => setTimeout(r, 0));
+    const reply = String(cookie.props.get('pLast'));
+    assert.match(reply, /HTTP\/1\.1 200 OK/);
+    const url = /Location: ([^\r\n]+)/.exec(reply)?.[1];
+    assert.equal(url, 'http://localhost:8080/ad.gif');
+    assert.equal(redirects[0], 'follow');
+    const id = engine.preloadNetThing(url!);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(engine.netDone(id), 1);
+    assert.equal(engine.importFileInto(ref, url!), 1);
+    const image = engine.memberFor(ref)?.image;
+    assert.ok(image);
+    assert.equal(image.width, 2);
+    assert.equal(image.height, 1);
+    assert.deepEqual([...image.ensure()], [255, 0, 0, 255, 0, 255, 0, 255]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 test('HttpCookie direct image replies are handed to the corpus import path', async () => {
   // A #bitmap download is only imported via handleContentResponse's redirect
   // branch (preloadNetThing(Location) -> importFileInto). A server that answers

@@ -1501,9 +1501,9 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
       this.pushNetMessage(st, { subject: '', content: '', senderID: http.host, errorCode: 1 });
       return;
     }
-    const init: { method: string; headers?: Record<string, string>; body?: string; redirect: 'manual' } = {
+    const init: { method: string; headers?: Record<string, string>; body?: string; redirect: 'follow' } = {
       method,
-      redirect: 'manual',
+      redirect: 'follow',
     };
     if (Object.keys(headers).length) init.headers = headers;
     if (body) init.body = body;
