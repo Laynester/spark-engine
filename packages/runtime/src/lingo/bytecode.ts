@@ -1,4 +1,4 @@
-import type { Expr, Script, Stmt, TheSegment } from './ast.js';
+import type { Expr, Handler, Script, Stmt, TheSegment } from './ast.js';
 
 // Lingo bytecode (LBC1): a compact binary form of the parsed Lingo AST. The
 // bundler compiles each .ls script once and ships the bytes; the runtime
@@ -135,6 +135,11 @@ class Reader {
     const s = dec.decode(this.buf.subarray(this.pos, this.pos + n));
     this.pos += n;
     return s;
+  }
+
+  skipStr(): void {
+    const n = this.u31();
+    this.pos += n;
   }
 
   strs(): string[] {
@@ -490,6 +495,166 @@ function decodeStmts(r: Reader): Stmt[] {
   return out;
 }
 
+/** Step over one expression: the same walk as `decodeExpr`, building nothing. */
+function skipExpr(r: Reader): void {
+  const tag = r.u8();
+  switch (tag) {
+    case EXPR_NUM:
+      r.pos += 9;
+      return;
+    case EXPR_STR:
+    case EXPR_SYMBOL:
+    case EXPR_IDENT:
+      r.skipStr();
+      return;
+    case EXPR_LIST:
+      skipExprs(r);
+      return;
+    case EXPR_PROPLIST:
+      for (let n = r.u31(); n > 0; n--) {
+        skipExpr(r);
+        skipExpr(r);
+      }
+      return;
+    case EXPR_UNARY:
+      r.pos += 1;
+      skipExpr(r);
+      return;
+    case EXPR_BINARY:
+      r.skipStr();
+      skipExpr(r);
+      skipExpr(r);
+      return;
+    case EXPR_CALL:
+      skipExpr(r);
+      skipExprs(r);
+      return;
+    case EXPR_PROP:
+      skipExpr(r);
+      r.skipStr();
+      return;
+    case EXPR_INDEX:
+      skipExpr(r);
+      skipExpr(r);
+      return;
+    case EXPR_CHUNK:
+      skipExpr(r);
+      r.pos += 1;
+      if (r.u8() === 1) skipExpr(r);
+      if (r.u8() === 1) skipExpr(r);
+      return;
+    case EXPR_CHUNK_COUNT:
+      skipExpr(r);
+      r.pos += 1;
+      return;
+    case EXPR_THE:
+      r.skipStr();
+      for (let n = r.u31(); n > 0; n--) {
+        r.pos += 1;
+        r.skipStr();
+        if (r.u8() === 1) skipExpr(r);
+        if (r.u8() === 1) r.skipStr();
+      }
+      return;
+    case EXPR_EMPTY:
+      return;
+    default:
+      throw new Error(`bytecode: unknown expr tag ${tag}`);
+  }
+}
+
+function skipExprs(r: Reader): void {
+  for (let n = r.u31(); n > 0; n--) skipExpr(r);
+}
+
+/** Step over one statement: the same walk as `decodeStmt`, building nothing. */
+function skipStmt(r: Reader): void {
+  const tag = r.u8();
+  switch (tag) {
+    case STMT_ASSIGN:
+      skipExpr(r);
+      skipExpr(r);
+      return;
+    case STMT_PUT:
+      skipExpr(r);
+      if (r.u8() === 1) skipExpr(r);
+      r.pos += 1;
+      return;
+    case STMT_DELETE:
+    case STMT_EXPR:
+      skipExpr(r);
+      return;
+    case STMT_IF:
+      skipExpr(r);
+      skipStmts(r);
+      skipStmts(r);
+      return;
+    case STMT_CASE:
+      skipExpr(r);
+      for (let n = r.u31(); n > 0; n--) {
+        if (r.u8() === 1) skipExprs(r);
+        skipStmts(r);
+      }
+      return;
+    case STMT_REPEAT_WITH:
+      r.skipStr();
+      skipExpr(r);
+      skipExpr(r);
+      r.pos += 1;
+      skipStmts(r);
+      return;
+    case STMT_REPEAT_IN:
+      r.skipStr();
+      skipExpr(r);
+      skipStmts(r);
+      return;
+    case STMT_REPEAT_WHILE:
+      skipExpr(r);
+      skipStmts(r);
+      return;
+    case STMT_EXIT:
+    case STMT_EXIT_REPEAT:
+    case STMT_NEXT_REPEAT:
+      return;
+    case STMT_RETURN: {
+      const k = r.u8();
+      if (k === 1) skipExpr(r);
+      else if (k !== 0) skipExprs(r);
+      return;
+    }
+    case STMT_GLOBAL_DECL:
+      for (let n = r.u31(); n > 0; n--) r.skipStr();
+      return;
+    default:
+      throw new Error(`bytecode: unknown stmt tag ${tag}`);
+  }
+}
+
+function skipStmts(r: Reader): void {
+  for (let n = r.u31(); n > 0; n--) skipStmt(r);
+}
+
+/**
+ * A handler whose statements are decoded when it is first used. A hotel session
+ * loads thousands of handlers and runs a fraction of them, and the trees of the
+ * rest were the largest thing on the heap.
+ */
+function lazyHandler(name: string, params: string[], bytes: Uint8Array, view: DataView, start: number): Handler {
+  let body: Stmt[] | null = null;
+  return {
+    name,
+    params,
+    get body(): Stmt[] {
+      if (body === null) {
+        const r = new Reader(bytes, view);
+        r.pos = start;
+        body = decodeStmts(r);
+      }
+      return body;
+    },
+  };
+}
+
 /** Compile a parsed script to LBC1 bytes. */
 export function encodeScript(script: Script): Uint8Array {
   const w = new Writer();
@@ -508,7 +673,8 @@ export function encodeScript(script: Script): Uint8Array {
   return w.out();
 }
 
-/** Decode LBC1 bytes back into the exact AST shapes the interpreter walks. */
+/** Decode LBC1 bytes back into the exact AST shapes the interpreter walks. The
+ *  bytes are kept: each handler's body is read from them on first use. */
 export function decodeScript(bytes: Uint8Array): Script {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const r = new Reader(bytes, view);
@@ -520,9 +686,14 @@ export function decodeScript(bytes: Uint8Array): Script {
   const name = r.str();
   const props = r.strs();
   const globals = r.strs();
-  const handlers = [];
+  const handlers: Handler[] = [];
   for (let n = r.u31(); n > 0; n--) {
-    handlers.push({ name: r.str(), params: r.strs(), body: decodeStmts(r) });
+    const handlerName = r.str();
+    const params = r.strs();
+    handlers.push(lazyHandler(handlerName, params, bytes, view, r.pos));
+    // Walked now, so that damaged bytes are refused here and not mid-game.
+    skipStmts(r);
   }
+  if (r.pos > bytes.length) throw new Error('bytecode: truncated');
   return { name, type, props, globals, handlers, source: '' };
 }

@@ -62,53 +62,90 @@ function cornerIndices(width: number, height: number): number[] {
   return [0, width - 1, (height - 1) * width, (height - 1) * width + (width - 1)];
 }
 
-function edgeIndices(width: number, height: number): number[] {
-  const out: number[] = [];
-  if (width <= 0 || height <= 0) return out;
+let edges = new Int32Array(0);
+let edgeStore = edges;
+let edgesW = 0;
+let edgesH = 0;
+
+/** Every border pixel's index. Shared and overwritten when another size is asked
+ *  for, so read it before that: one bake looks at the same border several times. */
+function edgeIndices(width: number, height: number): Int32Array {
+  if (width === edgesW && height === edgesH) return edges;
+  edgesW = width;
+  edgesH = height;
+  if (width <= 0 || height <= 0) return (edges = edgeStore.subarray(0, 0));
+  const most = 2 * (width + height);
+  if (edgeStore.length < most) edgeStore = new Int32Array(most);
+  const out = edgeStore;
+  let n = 0;
   for (let x = 0; x < width; x++) {
-    out.push(x);
-    if (height > 1) out.push((height - 1) * width + x);
+    out[n++] = x;
+    if (height > 1) out[n++] = (height - 1) * width + x;
   }
   for (let y = 1; y < height - 1; y++) {
-    out.push(y * width);
-    if (width > 1) out.push(y * width + (width - 1));
+    out[n++] = y * width;
+    if (width > 1) out[n++] = y * width + (width - 1);
   }
-  return out;
+  return (edges = out.subarray(0, n));
 }
 
-function inferDominantEdgeRgb(rgba: Uint8Array | Uint8ClampedArray, width: number, height: number): number | null {
-  const counts = new Map<number, number>();
-  let opaqueEdgeCount = 0;
-  let dominant = -1;
-  let dominantCount = 0;
-  for (const i of edgeIndices(width, height)) {
-    if (!isOpaque(rgba, i)) continue;
-    const rgb = rgbAt(rgba, i);
-    const count = (counts.get(rgb) ?? 0) + 1;
-    counts.set(rgb, count);
-    opaqueEdgeCount++;
-    if (count > dominantCount) {
-      dominantCount = count;
-      dominant = rgb;
+let floodMask = new Uint8Array(0);
+let floodStack = new Int32Array(1024);
+
+/**
+ * The background reachable from the border: 1 for every pixel that is
+ * transparent or background, connected to the edge through others like it.
+ * Background is palette slot 0 when `indices` is given, else the colour `rgb`,
+ * give or take `tolerance` per channel.
+ *
+ * The result is a shared buffer, valid until the next flood: a crowded room
+ * floods over a thousand surfaces a second, and fresh buffers for each were a
+ * large part of its garbage.
+ */
+function floodBackground(
+  rgba: Uint8Array | Uint8ClampedArray,
+  width: number,
+  height: number,
+  indices: Uint8Array | null,
+  rgb: number,
+  tolerance: number,
+): Uint8Array {
+  const n = width * height;
+  if (floodMask.length < n) floodMask = new Uint8Array(n);
+  else floodMask.fill(0, 0, n);
+  const mask = floodMask;
+  let stack = floodStack;
+  let top = 0;
+  const seed = (i: number): void => {
+    if (mask[i] !== 0) return;
+    const o = i * 4;
+    if (rgba[o + 3] !== 0) {
+      if (indices !== null) {
+        if (indices[i] !== 0) return;
+      } else {
+        const colour = (rgba[o] << 16) | (rgba[o + 1] << 8) | rgba[o + 2];
+        if (colour !== rgb && (tolerance === 0 || !matchesRgb(colour, rgb, tolerance))) return;
+      }
     }
-  }
-  if (opaqueEdgeCount === 0 || dominant < 0) return null;
-  let uniform = true;
-  for (let i = 0; i < width * height; i++) {
-    if (isOpaque(rgba, i) && rgbAt(rgba, i) !== dominant) {
-      uniform = false;
-      break;
+    mask[i] = 1;
+    if (top === stack.length) {
+      floodStack = new Int32Array(top * 2);
+      floodStack.set(stack);
+      stack = floodStack;
     }
+    stack[top++] = i;
+  };
+  const border = edgeIndices(width, height);
+  for (let e = 0; e < border.length; e++) seed(border[e]);
+  while (top > 0) {
+    const i = stack[--top];
+    const x = i % width;
+    if (x > 0) seed(i - 1);
+    if (x + 1 < width) seed(i + 1);
+    if (i >= width) seed(i - width);
+    if (i + width < n) seed(i + width);
   }
-  if (uniform) return null;
-  let opaqueCornerCount = 0;
-  for (const i of cornerIndices(width, height)) {
-    if (!isOpaque(rgba, i)) continue;
-    opaqueCornerCount++;
-    if (rgbAt(rgba, i) !== dominant) return null;
-  }
-  if (opaqueCornerCount === 0 || dominantCount * 4 < opaqueEdgeCount * 3) return null;
-  return dominant;
+  return mask;
 }
 
 /**
@@ -163,7 +200,9 @@ function hasOpaqueNonNearWhiteContent(
 function whiteEdgeDominates(rgba: Uint8Array | Uint8ClampedArray, width: number, height: number): boolean {
   let opaqueEdge = 0;
   let whiteEdge = 0;
-  for (const i of edgeIndices(width, height)) {
+  const border = edgeIndices(width, height);
+  for (let e = 0; e < border.length; e++) {
+    const i = border[e];
     if (!isOpaque(rgba, i)) continue;
     opaqueEdge++;
     if (rgbAt(rgba, i) === 0xffffff) whiteEdge++;
@@ -191,7 +230,9 @@ function resolveMatteMode(rgba: Uint8Array | Uint8ClampedArray, width: number, h
 function borderIsTransparent(rgba: Uint8Array | Uint8ClampedArray, width: number, height: number, threshold = 0.5): boolean {
   let total = 0;
   let transparent = 0;
-  for (const i of edgeIndices(width, height)) {
+  const border = edgeIndices(width, height);
+  for (let e = 0; e < border.length; e++) {
+    const i = border[e];
     total++;
     if (rgba[i * 4 + 3] === 0) transparent++;
   }
@@ -200,7 +241,9 @@ function borderIsTransparent(rgba: Uint8Array | Uint8ClampedArray, width: number
 
 function resolveBackgroundTransparent(rgba: Uint8Array | Uint8ClampedArray, width: number, height: number): MatteSpec | null {
   let nearWhiteEdge = false;
-  for (const i of edgeIndices(width, height)) {
+  const border = edgeIndices(width, height);
+  for (let e = 0; e < border.length; e++) {
+    const i = border[e];
     if (isOpaque(rgba, i) && isNearWhiteGrayscale(rgbAt(rgba, i), NEAR_WHITE_MIN, NEAR_WHITE_DELTA)) {
       nearWhiteEdge = true;
       break;
@@ -271,7 +314,9 @@ function paintsMatteWhite(mode: BakeMode): boolean {
 }
 
 function whiteEdgeExists(rgba: Uint8Array | Uint8ClampedArray, width: number, height: number): boolean {
-  for (const i of edgeIndices(width, height)) {
+  const border = edgeIndices(width, height);
+  for (let e = 0; e < border.length; e++) {
+    const i = border[e];
     if (isOpaque(rgba, i) && rgbAt(rgba, i) === 0xffffff) return true;
   }
   return false;
@@ -300,7 +345,9 @@ function whiteEdgeExists(rgba: Uint8Array | Uint8ClampedArray, width: number, he
 function whiteBorderDominates(rgba: Uint8Array | Uint8ClampedArray, width: number, height: number): boolean {
   let opaque = 0;
   let white = 0;
-  for (const i of edgeIndices(width, height)) {
+  const border = edgeIndices(width, height);
+  for (let e = 0; e < border.length; e++) {
+    const i = border[e];
     if (!isOpaque(rgba, i)) continue;
     opaque++;
     if (rgbAt(rgba, i) === 0xffffff) white++;
@@ -339,33 +386,7 @@ function indexZeroFloodMask(
 ): Uint8Array | null {
   const n = width * height;
   if (width <= 0 || height <= 0 || indices.length < n) return null;
-  const reachable = new Uint8Array(n);
-  const queue: number[] = [];
-  const seed = (x: number, y: number): void => {
-    const i = y * width + x;
-    if (reachable[i]) return;
-    if (rgba[i * 4 + 3] !== 0 && indices[i] !== 0) return;
-    reachable[i] = 1;
-    queue.push(i);
-  };
-  for (let x = 0; x < width; x++) {
-    seed(x, 0);
-    seed(x, height - 1);
-  }
-  for (let y = 1; y < height - 1; y++) {
-    seed(0, y);
-    seed(width - 1, y);
-  }
-  while (queue.length > 0) {
-    const i = queue.pop()!;
-    const x = i % width;
-    const y = (i - x) / width;
-    if (x > 0) seed(x - 1, y);
-    if (x + 1 < width) seed(x + 1, y);
-    if (y > 0) seed(x, y - 1);
-    if (y + 1 < height) seed(x, y + 1);
-  }
-  return reachable;
+  return floodBackground(rgba, width, height, indices, 0, 0);
 }
 
 export function bakeEdgeBackground(
@@ -479,34 +500,7 @@ export function bakeEdgeBackground(
     if (!matte) return false;
   }
 
-  const connected = new Uint8Array(n);
-  const queue: number[] = [];
-  const seed = (x: number, y: number): void => {
-    const i = y * width + x;
-    if (connected[i]) return;
-    const opaque = isOpaque(rgba, i);
-    if (!opaque || (matchByIndex ? indices![i] === 0 : matchesRgb(rgbAt(rgba, i), matte.rgb, matte.tolerance))) {
-      connected[i] = 1;
-      queue.push(i);
-    }
-  };
-  for (let x = 0; x < width; x++) {
-    seed(x, 0);
-    seed(x, height - 1);
-  }
-  for (let y = 1; y < height - 1; y++) {
-    seed(0, y);
-    seed(width - 1, y);
-  }
-  while (queue.length > 0) {
-    const i = queue.pop()!;
-    const x = i % width;
-    const y = (i - x) / width;
-    if (x > 0) seed(x - 1, y);
-    if (x + 1 < width) seed(x + 1, y);
-    if (y > 0) seed(x, y - 1);
-    if (y + 1 < height) seed(x, y + 1);
-  }
+  const connected = floodBackground(rgba, width, height, matchByIndex ? indices! : null, matte.rgb, matte.tolerance);
 
   // The keyed rectangle is written as transparent black, EXCEPT for
   // 'matteIdentity' (ink 39, Darkest): its blend is GL MIN with RGB factors
@@ -587,36 +581,7 @@ export function matteRegionMask(
   }
   if (!matte) return null;
 
-  const full = new Uint8Array(imgW * imgH);
-  const queue: number[] = [];
-  const seed = (x: number, y: number): void => {
-    const i = y * imgW + x;
-    if (full[i]) return;
-    if (
-      rgba[i * 4 + 3] === 0 ||
-      (indexKeyed ? indices![i] === 0 : matchesRgb(rgbAt(rgba, i), matte.rgb, matte.tolerance))
-    ) {
-      full[i] = 1;
-      queue.push(i);
-    }
-  };
-  for (let x = 0; x < imgW; x++) {
-    seed(x, 0);
-    seed(x, imgH - 1);
-  }
-  for (let y = 1; y < imgH - 1; y++) {
-    seed(0, y);
-    seed(imgW - 1, y);
-  }
-  while (queue.length > 0) {
-    const i = queue.pop()!;
-    const x = i % imgW;
-    const y = (i - x) / imgW;
-    if (x > 0) seed(x - 1, y);
-    if (x + 1 < imgW) seed(x + 1, y);
-    if (y > 0) seed(x, y - 1);
-    if (y + 1 < imgH) seed(x, y + 1);
-  }
+  const full = floodBackground(rgba, imgW, imgH, indexKeyed ? indices! : null, matte.rgb, matte.tolerance);
 
   const mask = new Uint8Array(rw * rh);
   let background = 0;
@@ -730,6 +695,28 @@ export function applyMaskAlpha(
     }
   }
   return changed;
+}
+
+/** An ink 9 mask, already decoded, and where it sits over the art. */
+export interface PixelMask {
+  width: number;
+  height: number;
+  rgba: Uint8Array | Uint8ClampedArray;
+  offX: number;
+  offY: number;
+}
+
+/** `src` seen through an ink 9 mask, written to `out` (which may be `src` itself). */
+export function maskPixels(
+  src: Uint8Array | Uint8ClampedArray,
+  w: number,
+  h: number,
+  mask: PixelMask,
+  out: Uint8ClampedArray,
+): Uint8ClampedArray {
+  if (out !== src) out.set(src);
+  applyMaskAlpha(out, w, h, mask.rgba, mask.width, mask.height, mask.offX, mask.offY);
+  return out;
 }
 
 export function bakeModeForInk(ink: number): BakeMode | null {
@@ -1085,9 +1072,9 @@ export function blendModeForInk(ink: number): 'normal' | 'add' | 'subtract-gl' |
     // 35 Subtract Pin CLAMPS, which GL reverse-subtract does exactly.
     case 35:
       return SUBTRACT_BLEND_MODE;
-    // 37/40 (Lightest/Lighten) are GL MAX with the destination alpha preserved.
+    // 37 (Lightest) is GL MAX with the destination alpha preserved. 40 (Lighten)
+    // is NOT its twin: like 41 it only reacts to the sprite's own colours.
     case 37:
-    case 40:
       return LIGHTEST_BLEND_MODE;
     // 39 (Darkest) is normally per-channel MIN, but in its only use the ink-6
     // band is painted over it: see the note above.
@@ -1100,8 +1087,6 @@ export function blendModeForInk(ink: number): 'normal' | 'add' | 'subtract-gl' |
       return REVERSE_BLEND_MODE;
     case 6:
       return NOT_REVERSE_BLEND_MODE;
-    case 41:
-      return 'normal';
     default:
       return 'normal';
   }
@@ -1282,9 +1267,14 @@ const PIXEL_TEST_INKS = new Set([4, 7, 8]);
  * Does this sprite's click area follow its DISPLAYED pixels (true) or its whole
  * rectangle (false)? See the note above: `alphaArt` is the artwork's own alpha
  * channel, honoured for the matte ink family. Ink 36 answers `false` whatever
- * the artwork's depth — it is Director's rectangle case. */
-export function inkUsesPixelHitTest(ink: number, alphaArt = false): boolean {
-  if (ink === 36) return false;
+ * the artwork's depth — it is Director's rectangle case — unless the sprite is
+ * drawn `mirrored`. There the movie cannot do its own see-through test:
+ * `validateEvent` samples `getPixel(mouse - sprite.left)`, which ignores the
+ * flip, so a chair back facing the other way kept clicks on the sitter's visible
+ * head and shoulders. Testing the displayed pixel here is a deliberate departure
+ * from Director for those sprites. */
+export function inkUsesPixelHitTest(ink: number, alphaArt = false, mirrored = false): boolean {
+  if (ink === 36) return mirrored;
   return alphaArt || PIXEL_TEST_INKS.has(ink);
 }
 
@@ -1296,8 +1286,9 @@ export function spritePixelHitTest(
   px: number,
   py: number,
   alphaArt = false,
+  mirrored = false,
 ): boolean {
-  if (!inkUsesPixelHitTest(ink, alphaArt)) return true;
+  if (!inkUsesPixelHitTest(ink, alphaArt, mirrored)) return true;
   if (!pixels || w < 1 || h < 1) return true;
   if (px < 0 || py < 0 || px >= w || py >= h) return true;
   // A hole in the DISPLAYED pixels settles it: the click belongs to the sprite

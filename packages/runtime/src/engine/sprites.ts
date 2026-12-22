@@ -1,4 +1,4 @@
-import { LList } from '../lingo/values.js';
+import { LList, type LVal } from '../lingo/values.js';
 import type { Member } from './members.js';
 
 export class Channel {
@@ -39,6 +39,8 @@ export class Channel {
   flipH = 0;
   flipV = 0;
   scale = 1;
+  /** The mouse cursor over this sprite: a system number, `[member, mask]`, or 0 for the movie's own. */
+  cursor: LVal = 0;
 
   constructor(public number: number) {
     this.locZ = number;

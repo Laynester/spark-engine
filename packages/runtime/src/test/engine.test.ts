@@ -373,7 +373,7 @@ test('engine palette reads accept PALB binary palettes from the bundle', async (
     'hh_palb/0001_bitmap_Logo.png': new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]),
     // PALB: 2 triplets (white, black) — as the bundler's encodePalette emits.
     'hh_palb/0001_bitmap_Logo.pal': new Uint8Array([0x50, 0x41, 0x4c, 0x42, 0x02, 0x00, 255, 255, 255, 0, 0, 0]),
-    // palette member: 1 triplet (grey) — the movie-level currentPalette source.
+    // palette member: 1 triplet (grey).
     'hh_palb/0002_palette_citybg.pal': new Uint8Array([0x50, 0x41, 0x4c, 0x42, 0x01, 0x00, 128, 128, 128]),
   };
   const source: BundleSource = {
@@ -392,7 +392,6 @@ test('engine palette reads accept PALB binary palettes from the bundle', async (
   const pal = cast.members.get(2);
   assert.ok(pal);
   assert.deepEqual(pal.palette, [[128, 128, 128]], 'palette member parsed from PALB bytes');
-  assert.deepEqual(e.currentPalette, [[128, 128, 128]], 'palette member drives currentPalette');
 });
 
 test('loadCast reads single-stream spark bundles (bundler buildSpark format)', async () => {
@@ -662,7 +661,8 @@ test('Lingo symbols fold case: equality, proplist keys, list search, object ids'
   const run = script.handlers.find((h) => h.name.toLowerCase() === 'run')!;
   const res = e.interp.callHandler(script, run, [], null, new Set()) as LList;
   const got = res.items.map((v) => (v instanceof LSymbol ? `#${v.name}` : v));
-  assert.deepEqual(got, [1, 7, 7, 5, 2, 371, '#info', 1, 1, 0]);
+  // getOne on a linear list is getPos (drmx2004_scripting_ref.txt, getOne()).
+  assert.deepEqual(got, [1, 7, 7, 5, 2, 371, 1, 1, 1, 0]);
   // Object ids fold too (engine registry + getObject/objectExists builtins).
   e.addScriptMember('ObjBase', 'movie', ['on construct me', '  return 1', 'end'].join('\n'));
   const obj = e.interp.newInstance(e.resolveScript('ObjBase')!, []);
@@ -2275,9 +2275,10 @@ test('min/max unwrap a single list arg; sqrt/power keep float typing', () => {
   // min/max: one LIST arg is unwrapped element-wise — Room
   // Component 0011:341 `tRemoveCount = min([tRemoveCountMax, tActiveObjCount])`
   // and Visualizer Part Wrapper 0079:304 `min(tLocs[#X1])`; without the unwrap
-  // asNum(list) = 0 collapsed the result. sqrt always returns a Float and
+  // asNum(list) = 0 collapsed the result. sqrt of a Float is a Float (of an
+  // integer, a rounded integer: the reference's `put sqrt(3)` is 2) and
   // power is a Float when either operand is — the mark makes
-  // `sqrt(4) / 2` a float division instead of int-truncated (CIterateSeed's
+  // `sqrt(4.0) / 2` a float division instead of int-truncated (CIterateSeed's
   // `n / power(2, s)` wire-seed math depends on the division typing).
   const e = new DirectorEngine();
   const ev = (s: string) => e.interp.evalExpressionString(s);
@@ -2289,8 +2290,9 @@ test('min/max unwrap a single list arg; sqrt/power keep float typing', () => {
   // sqrt of a perfect square stays float-typed: sqrt(4) / 2 = 2.0/2 = 1.0
   // (a truncating int division of an unmarked sqrt(4)=2 would give 1 too, so
   // probe the DIVISION type through float() of the quotient path instead:
-  // sqrt(9) / 2 must float-divide to 1.5, and sqrt(9) / 0 coerces like float).
-  assert.equal(ev('sqrt(9) / 2'), 1.5);
+  // sqrt(9.0) / 2 must float-divide to 1.5, and sqrt(9) / 0 coerces like float).
+  assert.equal(ev('sqrt(9.0) / 2'), 1.5);
+  assert.equal(ev('sqrt(16) / 3'), 1);
   assert.equal(ev('sqrt(4) / 0'), 2); // float-marked: 2.0/1 float path
   assert.equal(ev('power(2, 3)'), 8);
   assert.equal(ev('power(2.0, 3) / 2'), 4);
@@ -4118,6 +4120,82 @@ test('image.paletteRef remaps 8-bit pixels through the target palette (U67 messe
   assert.equal(e.resolvePaletteTable(0), null);
 });
 
+test('#palette: #systemMac resolves to the built-in Mac ramp (info_stand info_plate was black)', () => {
+  // hh_interface's `info_plate` (94x50) is a diamond authored against the
+  // System Mac grey ramp — its exported indices are 247 (2116 px = the body),
+  // 250 (92 px = the shaded lower-right facet), 255 (284 px = the outline) and
+  // 0 (the white key background). The MEMBER it hangs off declares clutId 3 =
+  // `interface palette`, which holds BLACK at all of 246-255, so a consumer
+  // that only knows the member palette renders a black diamond.
+  // `hh_room_utils/texts/0033_text_info_stand.window.txt` is why it is grey in
+  // the original: `[#member: "info_plate", ..., #palette: #systemMac, ...]`.
+  // Layout_Parser leaves a SYMBOL palette alone (it only rewrites STRING ones
+  // into "<name> Duplicate" members) and the element wrapper assigns it as
+  // `pimage.paletteRef = pPalette` (fuse_client 0058 Unique_Element_Class
+  // `define`, reached through `#palette:` on 0056 Element_Wrapper_Class), so
+  // the symbol MUST resolve to the built-in table or the remap silently
+  // no-ops.
+  const e = new DirectorEngine();
+  const pal = e.addScriptMember('interface palette', 'unknown', '');
+  pal.kind = 'palette';
+  // The member palette: white at 0, black everywhere the plate uses (the real
+  // interface palette is black at 246-255 — that is the whole bug).
+  const memberPal: number[][] = Array.from({ length: 256 }, (_, i) => (i === 0 ? [255, 255, 255] : [0, 0, 0]));
+  pal.palette = memberPal;
+  const bm = e.addScriptMember('info_plate', 'unknown', '');
+  bm.kind = 'bitmap';
+  bm.palette = memberPal;
+  // One plate scanline: body, facet, outline, background — every one of the
+  // three authored slots is BLACK in the member palette, so only a TRUE-index
+  // remap can tell them apart (a colour-keyed remap would send all three to
+  // Mac 247 and lose the outline).
+  const indices = Uint8Array.from([247, 250, 255, 0]);
+  const img = new LImage(4, 1);
+  const d = img.ensure();
+  for (let i = 0; i < 4; i++) d[i * 4 + 3] = 255; // opaque black through the member palette
+  img.indices = indices;
+  img.palette = memberPal;
+  bm.image = img;
+  const before = img.ensure();
+  assert.deepEqual([before[0], before[1], before[2]], [0, 0, 0], 'member palette is black at 247 — the state the element #palette has to override');
+  e.addScriptMember(
+    'PlateProbe',
+    'movie',
+    [
+      'on run me',
+      '  t = member("info_plate").image.duplicate()',
+      '  t.paletteRef = #systemMac',
+      '  return t',
+      'end',
+    ].join('\n'),
+  );
+  const script = e.resolveScript('PlateProbe')!;
+  const run = script.handlers.find((h) => h.name.toLowerCase() === 'run')!;
+  const out = e.interp.callHandler(script, run, [], null, new Set());
+  assert.ok(out instanceof LImage, 'handler returns the remapped duplicate');
+  const px = (out as LImage).ensure();
+  assert.deepEqual([px[0], px[1], px[2]], [187, 187, 187], 'index 247 body -> Mac light grey');
+  assert.deepEqual([px[4], px[5], px[6]], [119, 119, 119], 'index 250 facet -> Mac mid grey');
+  assert.deepEqual([px[8], px[9], px[10]], [0, 0, 0], 'index 255 outline stays black (true indices, not a colour match)');
+  assert.deepEqual([px[12], px[13], px[14]], [255, 255, 255], 'index 0 background stays white');
+  const mac = e.resolvePaletteTable(new LSymbol('systemMac'))!;
+  assert.equal(mac.length, 256);
+  assert.deepEqual(mac[0], [255, 255, 255]);
+  assert.deepEqual(mac[245], [238, 238, 238]);
+  assert.deepEqual(mac[247], [187, 187, 187]);
+  assert.deepEqual(mac[250], [119, 119, 119]);
+  assert.deepEqual(mac[254], [17, 17, 17]);
+  assert.deepEqual(mac[255], [0, 0, 0]);
+  // `#systemWin` is the other symbol form the corpus uses (shadows and the
+  // info_stand darkening bar); unhandled symbols still answer null.
+  const win = e.resolvePaletteTable(new LSymbol('systemWin'))!;
+  assert.equal(win.length, 256);
+  assert.deepEqual(win[0], [255, 255, 255]);
+  assert.deepEqual(win[245], [240, 240, 240]);
+  assert.deepEqual(win[255], [0, 0, 0]);
+  assert.equal(e.resolvePaletteTable(new LSymbol('systemMacD7')), null);
+});
+
 /** Build a tiny RGBA PNG (8-bit, filter 0) so memberImage's decode path is real. */
 function tinyRgbaPng(w: number, h: number, px: number[]): Uint8Array {
   const crcTable: number[] = [];
@@ -4492,20 +4570,20 @@ test('debugCopyOwner names the member behind an LImage (U66 copyPixels source lo
   assert.equal(e.debugCopyOwner(new LImage(1, 1)), '');
 });
 
-test('member image painted via copyPixels flips plain bitmap channel to live surface, keeps ink-9 mask path', () => {
+test('member image painted via copyPixels flips plain bitmap channel to live surface, ink-9 mask included', () => {
   // The FUSE screen camera does `member("fuse_screen").image.copyPixels(...)`
   // every frame. A bitmap member with raw PNG bytes must switch from the raw
   // static visual to a kind:'image' visual carrying the painted surface once
   // Lingo writes into it — otherwise the screen shows the original logo bitmap
-  // forever. Ink-9 masked members (pool water vesi1/vesimask1) must KEEP the
-  // raw+mask path: flipping them to a bare surface drops the mask.
-  const calls: { ch: number; kind: string; image?: unknown }[] = [];
+  // forever. An ink-9 member (pool water vesi1) flips too, and its mask member
+  // travels with the surface: the pool's ripples are painted into it.
+  const calls: { ch: number; kind: string; image?: unknown; maskBytes?: unknown }[] = [];
   const adapter = {
     setBackground() {},
     resize() {},
     refreshChannel() {},
-    setChannel(ch: number, v: { kind: string; image?: unknown } | null) {
-      calls.push(v ? { ch, kind: v.kind, image: v.image } : { ch, kind: 'null' });
+    setChannel(ch: number, v: { kind: string; image?: unknown; maskBytes?: unknown } | null) {
+      calls.push(v ? { ch, kind: v.kind, image: v.image, maskBytes: v.maskBytes } : { ch, kind: 'null' });
     },
   };
   const e = new DirectorEngine(adapter as never);
@@ -4525,6 +4603,7 @@ test('member image painted via copyPixels flips plain bitmap channel to live sur
   e.setSpriteProp(e.getSprite(9), 'member', (a.mem.castLibNumber << 16) | a.mem.number);
   // Ink-9 masked member (pool water) on channel 10.
   const b = rawMember('vesi1');
+  const bMask = rawMember('vesimask1');
   e.setMemberProp(b.ref, 'image', new LImage(2, 2));
   e.setSpriteProp(e.getSprite(10), 'member', (b.mem.castLibNumber << 16) | b.mem.number);
   e.setSpriteProp(e.getSprite(10), 'ink', 9);
@@ -4546,7 +4625,8 @@ test('member image painted via copyPixels flips plain bitmap channel to live sur
   e.interp.callHandler(paintScr, paintH, [], null, new Set());
   e.flushChannelVisuals();
   assert.equal(kindOf(9), 'image', 'plain painted member flips to kind:image');
-  assert.equal(kindOf(10), 'bitmap', 'ink-9 masked member KEEPS kind:bitmap (mask preserved)');
+  assert.equal(kindOf(10), 'image', 'and so does the ink-9 member');
+  assert.equal(calls.filter((c) => c.ch === 10).at(-1)!.maskBytes, bMask.mem.raw, 'with its mask');
   const last = calls.filter((c) => c.ch === 9);
   const vis = last[last.length - 1];
   assert.ok(vis.image instanceof LImage, 'visual must carry the member painted surface');
@@ -7635,7 +7715,8 @@ test('window focus loss drops held modifiers and the held press (room click gate
   e.dispatchKeyEvent('keyDown', 'Shift', 16, { alt: true, shift: true });
   assert.equal(e.interp.evalExpressionString('the optionDown'), 1);
   assert.equal(e.interp.evalExpressionString('the shiftDown'), 1);
-  assert.equal(e.interp.evalExpressionString('the keyPressed'), 'Shift');
+  e.dispatchKeyEvent('keyDown', 'q', 81, { alt: true, shift: true });
+  assert.equal(e.interp.evalExpressionString('the keyPressed'), 'q');
 
   e.dispatchPointerEvent('mouseDown', 1, 10, 10);
   assert.equal(e.interp.evalExpressionString('the mouseDown'), 1);
@@ -8266,6 +8347,62 @@ test('a SCRIPTED sprite with no pixel at the point still owns it when nothing re
   e.setSpriteProp(e.getSprite(41), 'visible', 0);
   e.dispatchPointerEvent('mouseMove', 0, 15, 15);
   assert.equal(e.interp.evalExpressionString('the rollover'), 0, 'unscripted transparent pixel is still click-through');
+});
+
+/**
+ * An avatar's CLICK TARGET is its invisible matte sprite: Human_Class_EX wires
+ * `pMatteSpr` with `castNum = pMember.number` (ink 8, blend 0) and hangs the
+ * `#mouseDown`/`#mouseEnter` procs on it — and it never sizes the matte, because
+ * adopting the member is supposed to do that.
+ *
+ * The FUSE Sprite Manager's `releaseSprite` leaves every pooled channel at
+ * `rect(0, 0, 1, 1)`, so a sprite that adopts its member through the NUMERIC alias
+ * (`castNum`/`memberNum`) used to keep the pool's 1x1 rect: the matte stayed one
+ * pixel and a click on the avatar body fell through to the room (the reported
+ * "i can click an avatar perfectly but when i go small scale it fails to click
+ * sprite pixels" — a scale switch recreates the Human on a recycled channel).
+ * `castNum` is Director's numeric alias of `sprite.member`, so it re-derives the
+ * natural size too; only the TRANSFORM (which the furniture flip sets *before*
+ * castNum) is kept.
+ */
+test('a sprite re-reserved from the pool keeps a castNum-assigned member clickable (avatar matte)', () => {
+  const e = new DirectorEngine();
+  e.addScriptMember('Broker', 'movie', ['on new me', '  return me', 'end'].join('\n'));
+  const canvas = hitTestMember(e, 5, 'sd_canvas_1_0_0', 64, 106);
+  paintRect(canvas, 20, 30, 43, 105); // the body; the rest of the canvas is keyed/transparent
+  canvas.regX = 0;
+  canvas.regY = 98;
+
+  const matte = e.getSprite(40);
+  // FUSE Sprite Manager releaseSprite left this channel in the pool: member(0)
+  // plus rect(0, 0, 1, 1).
+  e.setSpriteProp(matte, 'member', null);
+  e.setSpriteProp(matte, 'width', 1);
+  e.setSpriteProp(matte, 'height', 1);
+  e.setSpriteProp(matte, 'castNum', 0);
+  // Human_Class_EX define: the matte adopts the canvas member by NUMBER and is
+  // never re-sized.
+  e.setSpriteProp(matte, 'castNum', (1 << 16) | 5);
+  e.setSpriteProp(matte, 'scriptInstanceList', new LList([e.interp.evalExpressionString('new(script("Broker"))') as LObject]));
+  e.setSpriteProp(matte, 'locH', 100);
+  e.setSpriteProp(matte, 'locV', 200);
+  e.setSpriteProp(matte, 'ink', 8);
+  e.setSpriteProp(matte, 'blend', 0);
+
+  assert.equal(e.getChannel(40).width, undefined, 'the pooled 1x1 rect is dropped for the member natural size');
+  assert.equal(e.getChannel(40).height, undefined, 'both axes re-derive from the member');
+
+  // (130, 170) is on the avatar's body: the matte must own the click.
+  e.dispatchPointerEvent('mouseDown', 40, 130, 170);
+  assert.equal(e.interp.evalExpressionString('the clickOn'), 40, 'the re-reserved matte still takes the click');
+  // ...while a point outside the member's box is not the matte at all (the box is
+  // the member's natural size, not the pool's 1x1 one).
+  e.dispatchPointerEvent('mouseDown', 40, 180, 170);
+  assert.equal(e.interp.evalExpressionString('the clickOn'), 0, 'a point past the member box is not the matte');
+
+  // A stretch set AFTER the castNum still wins (Director semantics).
+  e.setSpriteProp(matte, 'width', 40);
+  assert.equal(e.getChannel(40).width, 40, 'a post-castNum stretch is honoured');
 });
 
 /**
@@ -10231,18 +10368,15 @@ test('paletteIndex(n) resolves RGB from the movie palette (Figure colors)', () =
       'end',
     ].join('\n'),
   );
-  // Fake the movie palette: index 0 = black, 1 = purple, 255 = white.
-  const pal: number[][] = Array.from({ length: 256 }, (_, i) => [i, i, i]);
-  pal[1] = [255, 0, 128];
-  pal[255] = [255, 255, 255];
-  e.currentPalette = pal;
+  // Habbo's movie palette is the Windows system one (movie.txt: default_palette
+  // -1:-101): 1 = cyan, 255 = black, whatever palettes the casts bring along.
   const script = e.resolveScript('PLT')!;
   const run = script.handlers.find((h) => h.name.toLowerCase() === 'run')!;
   const out = e.interp.callHandler(script, run, [], null, new Set()) as unknown as { items: number[] };
   // 512 is OUT of palette range (0-255) — Director treats a >255 integer as a
   // 0xRRGGBB color value (int->color: only 0..255 is a palette index), so
   // paletteIndex(512) = 0x000200, NOT a masked palette entry.
-  assert.deepEqual(out.items, [255, 0, 128, 255, 255, 255, 0, 2, 0], 'paletteIndex: 0-255 resolves the palette entry; >255 is the RGB value');
+  assert.deepEqual(out.items, [0, 255, 255, 0, 0, 0, 0, 2, 0], 'paletteIndex: 0-255 resolves the palette entry; >255 is the RGB value');
 });
 
 test('paletteIndex(0xFFFFFF) is WHITE — the catalogue *ffffff no-color marker', () => {
@@ -10259,10 +10393,6 @@ test('paletteIndex(0xFFFFFF) is WHITE — the catalogue *ffffff no-color marker'
     '  return [c.red, c.green, c.blue]',
     'end',
   ].join('\n'));
-  // A current palette whose entry 255 is BLACK — the failing case.
-  const pal: number[][] = Array.from({ length: 256 }, (_, i) => [i, i, i]);
-  pal[255] = [0, 0, 0];
-  e.currentPalette = pal;
   const script = e.resolveScript('NoColor')!;
   const run = script.handlers.find((h) => h.name.toLowerCase() === 'run')!;
   const out = e.interp.callHandler(script, run, [], null, new Set()) as unknown as { items: number[] };
@@ -10298,26 +10428,25 @@ test('copyPixels ink 36 keys WHITE, keeps the dark art (catalogue mini-bar previ
   assert.deepEqual(out.items, [0, 40, 200], 'ink 36 keys only the bg color; dark art survives');
 });
 
-test('image(w,h,8,paletteMember) makes that palette current for paletteIndex (navigator rows)', () => {
+test('paletteIndex(n) painted into image(w,h,8,paletteMember) is that palette\'s entry (navigator rows)', () => {
   // Navigator createRoomItemImage: `image(311,16,8,member("nav_ui_palette"))`
-  // then fills with `paletteIndex(82)` (the 218,218,218 row body). The image()
-  // builtin must adopt the palette member as the movie's current palette —
-  // mirroring the paletteref member setter — or paletteIndex resolves against
-  // the wrong/absent palette and the row paints neutral gray (was: NULL).
+  // then fills with `paletteIndex(82)` (the 218,218,218 row body). The caller
+  // makes its colour BEFORE the image exists: createRoomItemImage(1, paletteIndex(81)).
   const e = new DirectorEngine();
   const pal = e.addScriptMember('nav_ui_palette', 'unknown', '');
   pal.kind = 'palette';
   const table: number[][] = Array.from({ length: 256 }, (_, i) => [i, i, i]);
   table[82] = [218, 218, 218]; // the real nav row body
   pal.palette = table;
-  e.currentPalette = null; // no movie palette yet — the bug
   e.addScriptMember(
     'NavRow',
     'movie',
     [
       'on run',
+      '  n = paletteIndex(82)',
       '  t = image(311, 16, 8, member("nav_ui_palette"))',
-      '  c = paletteIndex(82)',
+      '  t.fill(6, 0, 246, 16, n)',
+      '  c = t.getPixel(10, 4)',
       '  return [c.red, c.green, c.blue]',
       'end',
     ].join('\n'),
@@ -10325,7 +10454,7 @@ test('image(w,h,8,paletteMember) makes that palette current for paletteIndex (na
   const script = e.resolveScript('NavRow')!;
   const run = script.handlers.find((h) => h.name.toLowerCase() === 'run')!;
   const out = e.interp.callHandler(script, run, [], null, new Set()) as unknown as { items: number[] };
-  assert.deepEqual(out.items, [218, 218, 218], 'image() with a palette member drives paletteIndex (navigator row body)');
+  assert.deepEqual(out.items, [218, 218, 218], 'the navigator row body');
 });
 
 test('call(#handler, spriteRef, ...) dispatches to the sprite behavior (room walk chain)', () => {
@@ -10533,7 +10662,6 @@ test('set member(x).palette attaches the palette table (private room patterns)',
   const run = script.handlers.find((h) => h.name.toLowerCase() === 'run')!;
   e.interp.callHandler(script, run, [], null, new Set());
   assert.deepEqual(bit.palette?.[1], [200, 120, 40], 'member.palette now carries the referenced palette table');
-  assert.deepEqual(e.currentPalette?.[1], [200, 120, 40], 'currentPalette follows the assignment');
 });
 
 test('propList count returns the number of pairs', () => {

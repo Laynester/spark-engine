@@ -5,7 +5,7 @@ import { WebAudioPlayer } from './engine/audio.js';
 import { PixiStage, parseRendererPreference } from './stage/pixi.js';
 import { DevOverlay } from './stage/devOverlay.js';
 import { enablePerf, perfMilestone } from './perf.js';
-import { rasterizeTextMember } from './stage/text.js';
+import { clearFontMetrics, rasterizeTextMember } from './stage/text.js';
 import { reclaimIfLegacyPage } from './legacy/reclaim.js';
 import { PersistWorker } from './worker/persist.js';
 
@@ -13,7 +13,6 @@ const SparkBase = (typeof HTMLElement !== 'undefined' ? HTMLElement : class {}) 
 
 export class SparkElement extends SparkBase {
   private engine: DirectorEngine | null = null;
-  private loader: BundleLoader | null = null;
   private stage: PixiStage | null = null;
   private booted = false;
   private _keyCleanup: (() => void) | null = null;
@@ -86,7 +85,6 @@ export class SparkElement extends SparkBase {
       const movieBytes = await fetchBytes(baseUrl);
       phase('movie bundle fetched');
       const loader = new BundleLoader(makeSource(baseUrl));
-      this.loader = loader;
       const cast = loader.register(movieBytes);
       if (!cast) {
         this.showError(`"${movie}" is not a valid bundle (no bundle-manifest.json)`);
@@ -163,14 +161,15 @@ export class SparkElement extends SparkBase {
       // saw one falls back to the async clipboard API.
       let pasteSeen = false;
       const onKeyDown = (e: KeyboardEvent): void => {
-        if (!this.engine) return;
-        this.engine.dispatchKeyEvent('keyDown', e.key, e.keyCode, {
+        const engine = this.engine;
+        if (!engine || typesElsewhere(e)) return;
+        engine.dispatchKeyEvent('keyDown', e.key, e.keyCode, {
           shift: e.shiftKey,
           alt: e.altKey,
           ctrl: e.ctrlKey,
           meta: e.metaKey,
+          numpad: e.location === 3,
         });
-        const engine = this.engine;
         // Ctrl+Alt together is AltGr on a Windows keyboard (it TYPES a
         // character), so it is not a command modifier — same rule as the
         // engine's insertion gate.
@@ -221,7 +220,7 @@ export class SparkElement extends SparkBase {
         // action also suppresses the copy/cut/paste event that carries the
         // clipboard data.
         if (!mod && engine.keyboardFocusSprite > 0 &&
-            (e.keyCode === 8 || e.key.length === 1 || e.key === ' ' || e.key.startsWith('Arrow'))) {
+            (e.key.length === 1 || /^(Arrow|Backspace|Delete|Home|End|Page|Tab)/.test(e.key))) {
           e.preventDefault();
         }
       };
@@ -231,17 +230,20 @@ export class SparkElement extends SparkBase {
           alt: e.altKey,
           ctrl: e.ctrlKey,
           meta: e.metaKey,
+          numpad: e.location === 3,
         });
       };
       /** Ctrl/Cmd+C: Director's field selection (when there is one) instead of
        *  whatever the page has highlighted. */
       const onCopy = (e: ClipboardEvent): void => {
+        if (typesElsewhere(e)) return;
         const text = this.engine?.focusedFieldSelectionText() ?? '';
         if (!text || !e.clipboardData) return;
         e.clipboardData.setData('text/plain', text);
         e.preventDefault();
       };
       const onCut = (e: ClipboardEvent): void => {
+        if (typesElsewhere(e)) return;
         if (!e.clipboardData || !this.engine?.focusedFieldSelectionText()) return;
         const text = this.engine.cutFocusedFieldSelection();
         if (!text) return;
@@ -249,6 +251,7 @@ export class SparkElement extends SparkBase {
         e.preventDefault();
       };
       const onPaste = (e: ClipboardEvent): void => {
+        if (typesElsewhere(e)) return;
         pasteSeen = true;
         const text = e.clipboardData?.getData('text/plain') ?? '';
         if (!text) return;
@@ -393,6 +396,7 @@ export class SparkElement extends SparkBase {
     }
     await Promise.all(pending);
     if (pending.length > 0) {
+      clearFontMetrics();
       for (const cast of engine.casts) {
         for (const member of cast.members.values()) {
           if (member.kind === 'text') member.image = undefined;
@@ -429,6 +433,12 @@ export class SparkElement extends SparkBase {
     this.appendChild(div);
     this.dispatchEvent(new CustomEvent('spark-error', { detail: { message: msg } }));
   }
+}
+
+/** The page's own text boxes keep their keys and their clipboard. */
+function typesElsewhere(e: Event): boolean {
+  const t = e.composedPath()[0];
+  return t instanceof Element && (/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || (t as HTMLElement).isContentEditable);
 }
 
 function makeSource(movieUrl: URL): BundleSource {

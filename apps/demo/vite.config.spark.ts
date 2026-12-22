@@ -28,6 +28,6 @@ export default defineConfig({
       name: 'Spark',
       fileName: () => 'spark.js',
     },
-    minify: false,
+    minify: true,
   },
 });

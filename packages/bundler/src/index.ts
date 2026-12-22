@@ -4,8 +4,8 @@ import { buildCastManifest, buildManifest, nodeFs } from './manifest.js';
 import type { CastUnit } from './manifest.js';
 import type { BundleManifest } from './types.js';
 import { buildZip, isTextPath, buildSpark, isSparkBytes, readSpark, SPARK_MAGIC } from './zip.js';
-import { encodePalette, parsePalTable } from './pal.js';
-import { decodeImage, encodeScript, inferScriptType, parseLingo } from '@spark/runtime';
+import { encodeColors, encodePalette, parsePalTable } from './pal.js';
+import { decodeImage, encodePix8, encodeScript, inferScriptType, parseLingo } from '@spark/runtime';
 
 export * from './pal.js';
 
@@ -162,16 +162,7 @@ function collectEntries(exportRoot: string, manifest: BundleManifest): Record<st
             const w = decoded.width;
             const h = decoded.height;
             if (w < 1 || h < 1 || w > 65535 || h > 65535 || decoded.indices.length !== w * h) continue;
-            const out = new Uint8Array(10 + decoded.indices.length);
-            out[0] = 0x50; out[1] = 0x49; out[2] = 0x58; out[3] = 0x38; // 'PIX8'
-            out[4] = w & 0xff;
-            out[5] = (w >> 8) & 0xff;
-            out[6] = h & 0xff;
-            out[7] = (h >> 8) & 0xff;
-            out[8] = 0;
-            out[9] = 0;
-            out.set(decoded.indices, 10);
-            pix8ByFile.set(m.file, out);
+            pix8ByFile.set(m.file, encodePix8(w, h, decoded.indices));
             continue;
           }
         }
@@ -197,16 +188,6 @@ function collectEntries(exportRoot: string, manifest: BundleManifest): Record<st
             palTable = null;
           }
           if (!palTable || palTable.length === 0) continue;
-          const pal = new Uint8Array(6 + palTable.length * 3);
-          pal[0] = 0x50; pal[1] = 0x41; pal[2] = 0x4c; pal[3] = 0x42; // 'PALB'
-          pal[4] = palTable.length & 0xff;
-          pal[5] = (palTable.length >> 8) & 0xff;
-          let po = 6;
-          for (const c of palTable) {
-            pal[po++] = c[0];
-            pal[po++] = c[1];
-            pal[po++] = c[2];
-          }
           const natural = new Map<number, number>();
           const naturalIndex = (r: number, g: number, b: number): number => {
             const key = (r << 16) | (g << 8) | b;
@@ -239,23 +220,17 @@ function collectEntries(exportRoot: string, manifest: BundleManifest): Record<st
             indices[i] = idx;
           }
           if (!ok) continue;
-          const frame = new Uint8Array(10 + indices.length);
-          frame[0] = 0x50; frame[1] = 0x49; frame[2] = 0x58; frame[3] = 0x38; // 'PIX8'
-          frame[4] = w & 0xff;
-          frame[5] = (w >> 8) & 0xff;
-          frame[6] = h & 0xff;
-          frame[7] = (h >> 8) & 0xff;
-          frame[8] = 0;
-          frame[9] = 0;
-          frame.set(indices, 10);
-          pix8ByFile.set(m.file, frame);
-          synthesizedPals.set(m.file, pal);
+          pix8ByFile.set(m.file, encodePix8(w, h, indices));
+          synthesizedPals.set(m.file, encodeColors(palTable.flat()));
           m.palRel = '__synthesized__';
           continue;
         }
-        // No palette companion (e.g. entry backdrops): first-seen order is
-        // fine — nothing index-remaps these members. Same PIX8 emission as
-        // the indexed path, with a synthesized table.
+        // No palette companion (entry backdrops, the 32-bit toolbar icons):
+        // the art is true colour and the first-seen indices are purely storage.
+        // The frame says so (its PIX8 true-colour flag) and carries its own table, because
+        // the movie does set `paletteRef` on these (every window element without
+        // a #palette gets #systemMac) and that must not touch their colours.
+        // The palRel companion stays for runtimes that predate the flag.
         const colorToIndex = new Map<number, number>();
         const colors: number[] = [];
         const indices = new Uint8Array(w * h);
@@ -281,22 +256,8 @@ function collectEntries(exportRoot: string, manifest: BundleManifest): Record<st
           indices[i] = idx;
         }
         if (!ok) continue;
-        const pal = new Uint8Array(6 + colors.length);
-        pal[0] = 0x50; pal[1] = 0x41; pal[2] = 0x4c; pal[3] = 0x42; // 'PALB'
-        pal[4] = count & 0xff;
-        pal[5] = (count >> 8) & 0xff;
-        pal.set(colors, 6);
-        const frame = new Uint8Array(10 + indices.length);
-        frame[0] = 0x50; frame[1] = 0x49; frame[2] = 0x58; frame[3] = 0x38; // 'PIX8'
-        frame[4] = w & 0xff;
-        frame[5] = (w >> 8) & 0xff;
-        frame[6] = h & 0xff;
-        frame[7] = (h >> 8) & 0xff;
-        frame[8] = 0;
-        frame[9] = 0;
-        frame.set(indices, 10);
-        pix8ByFile.set(m.file, frame);
-        synthesizedPals.set(m.file, pal);
+        pix8ByFile.set(m.file, encodePix8(w, h, indices, colors));
+        synthesizedPals.set(m.file, encodeColors(colors));
         m.palRel = '__synthesized__';
       } catch {
         // unreadable/undecodable: keep the PNG path

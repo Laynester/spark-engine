@@ -159,3 +159,22 @@ test('WebAudioPlayer cancellation: channel stop leaves other pending channels al
   assert.equal(player.isBusy(1), false);
   assert.equal(player.isBusy(2), true);
 });
+
+test('decoded sounds are dropped oldest first once they take too much memory', (t) => {
+  const { player, ctx } = audioFixture(t);
+  // 20 MB each once decoded.
+  const big = { duration: 60, length: 2_621_440, numberOfChannels: 2 } as AudioBuffer;
+  const raw = new Uint8Array(4);
+  const play = (name: string): boolean => {
+    const before = ctx.decodes.length;
+    player.play(1, name, raw);
+    if (ctx.decodes.length === before) return false;
+    ctx.decodes[before].success(big);
+    return true;
+  };
+  assert.ok(play('a') && play('b'), 'first plays decode');
+  assert.equal(play('a'), false, 'a is kept');
+  assert.equal(play('c'), true);
+  assert.equal(play('a'), false, 'a was played more recently than b');
+  assert.equal(play('b'), true, 'b was dropped');
+});

@@ -35,9 +35,11 @@ test('list / scalar divides element-wise (Director), not to 0', () => {
   assert.ok(Math.abs((parts[1] as number) - 128 / 255) < 1e-9, 'green 128/255');
   assert.equal(parts[2], 0);
 
+  // Whole numbers divided by a whole number stay whole (reference, "Arithmetic
+  // operators": 4/3 is 1).
   const ints = items(e.interp.evalExpressionString('[255, 128, 0] / 5'));
   assert.ok(Math.abs((ints[0] as number) - 51) < 1e-9);
-  assert.ok(Math.abs((ints[1] as number) - 25.6) < 1e-9);
+  assert.equal(ints[1], 25);
   assert.equal(ints[2], 0);
 
   // Control: the neighbours in the same operator family already did this.

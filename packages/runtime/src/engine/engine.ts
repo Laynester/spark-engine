@@ -1,11 +1,11 @@
 import type { Expr, Handler, Script, TheSegment } from '../lingo/ast.js';
 import { Env, Interpreter, NO_GLOBALS, scriptPropsLower, type GlobalHandlerRef, type InterpreterHost } from '../lingo/interpreter.js';
-import { createBuiltinTable, type BuiltinBackend, type BuiltinFn } from '../lingo/builtins.js';
+import { createBuiltinTable, type BuiltinBackend } from '../lingo/builtins.js';
 import { inferScriptType, parseLingo } from '../lingo/parser.js';
 import { decodeScript } from '../lingo/bytecode.js';
 import {
-  asNum, colorFrom, LEMPTY, toLingoString, VOID,
-  type LCastLibRef, type LMemberRef, type LObject, type LPoint, type LPropList,
+  asNum, colorFrom, toLingoString, VOID,
+  type LCastLibRef, type LMemberRef, type LObject,
   type LSpriteRef, type LStageRef, type LVal, type LWindowRef,
   LImage, LList, LPoint as LPointClass, LPropList as LPropListClass, LRect as LRectClass,
   LSymbol, intColor, LColor, hexColor, fontStyleFlags, duplicateValue, PropPairs, resolvePropKey,
@@ -17,11 +17,12 @@ import type { BundleLoader } from '../bundle/loader.js';
 import type { CastListEntry, CastManifest, MemberEntry, MovieConfig } from '../bundle/types.js';
 import { CastLib, Member, normalizeTextLines, parsePaletteBytes, parseShapeText, type ShapeDef } from './members.js';
 import { composeFilmLoopFrame, filmLoopImage, planFilmLoopComposition, prepareFilmTexture, type FilmLoopPlan, type FilmTexture, type FilmTile } from './filmloop.js';
-import { decodeImage } from './pix8.js';
+import { decodeImage, isTruecolorPix8 } from './pix8.js';
 import { decodeMemberMedia, encodeMemberMedia } from './media.js';
+import type { CursorMember } from '../stage/cursor.js';
 import { decodePng } from './png.js';
 import { decodeGif } from './gif.js';
-import { inverseDirectorTransformPoint } from '../stage/pixi.js';
+import { spritePixelAt } from '../stage/pixi.js';
 
 const WEB_TO_DIRECTOR_KEYCODE: Record<number, number> = {
   8: 51,
@@ -41,14 +42,76 @@ const WEB_TO_DIRECTOR_KEYCODE: Record<number, number> = {
   65: 0, 66: 11, 67: 8, 68: 2, 69: 14, 70: 3, 71: 5, 72: 4, 73: 34, 74: 38,
   75: 40, 76: 37, 77: 46, 78: 45, 79: 31, 80: 35, 81: 12, 82: 15, 83: 1,
   84: 17, 85: 32, 86: 9, 87: 13, 88: 7, 89: 16, 90: 6,
-  97: 83, 98: 84, 99: 85, 100: 86, 101: 87, 102: 88, 103: 89, 104: 91, 105: 92,
+  33: 116, 34: 121, 35: 119, 36: 115, 45: 114, 46: 117,
+  91: 55, 93: 55, 144: 71,
+  96: 82, 97: 83, 98: 84, 99: 85, 100: 86, 101: 87, 102: 88, 103: 89, 104: 91, 105: 92,
   112: 122, 113: 120, 114: 99, 115: 118, 116: 96, 117: 97, 118: 98, 119: 100,
+  106: 67, 107: 69, 109: 78, 110: 65, 111: 75,
   120: 101, 121: 109, 122: 111, 123: 110,
+  59: 41, 61: 24, 173: 27, 226: 10,
   186: 41, 187: 24, 188: 43, 189: 27, 190: 47, 191: 44, 192: 50,
   219: 33, 220: 42, 221: 30, 222: 39,
 };
+/** For a browser key without a Mac code. Passing the browser's own number on
+ *  would name some other key: Home is 36 there, and 36 is Return here. */
+const NO_KEYCODE = 127;
+const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'AltGraph', 'Meta', 'CapsLock', 'NumLock', 'ScrollLock', 'Fn']);
+
+/** One character left or right of a text offset; an emoji is two units long. */
+const stepBack = (text: string, at: number): number => at - ([...text.slice(Math.max(0, at - 2), at)].pop()?.length ?? 0);
+const stepOn = (text: string, at: number): number => at + (at < text.length ? String.fromCodePoint(text.codePointAt(at)!).length : 0);
 
 const GRAYSCALE_PALETTE: number[][] = Array.from({ length: 256 }, (_, i) => [255 - i, 255 - i, 255 - i]);
+
+/** Decode a run of concatenated `rrggbb` triplets into a Director color table. */
+function hexPalette(hex: string): number[][] {
+  const out: number[][] = [];
+  for (let i = 0; i + 6 <= hex.length; i += 6) {
+    out.push([
+      parseInt(hex.slice(i, i + 2), 16),
+      parseInt(hex.slice(i + 2, i + 4), 16),
+      parseInt(hex.slice(i + 4, i + 6), 16),
+    ]);
+  }
+  return out;
+}
+
+/**
+ * The built-in system palettes a `paletteRef` may NAME instead of referencing a
+ * member: `#systemMac` and `#systemWin`. 768 bytes of RGB triplets, copied
+ * verbatim from ScummVM's `engines/director/graphics-data.h` (`macPalette`,
+ * `winPalette`) — the same source rusty-air generates from
+ * (`director-core/src/palette_data.rs`).
+ *
+ * These are reachable only through the SYMBOL form, and the corpus uses it
+ * heavily: a window/room element writes `[#palette: #systemMac, ...]` (1253
+ * sprites in v14 alone, 48 more `#systemWin`), Layout_Parser passes the symbol
+ * through untouched (it only rewrites STRING palettes into "<name> Duplicate"
+ * members), and the element wrapper assigns it onto the art as
+ * `pimage.paletteRef = pPalette` (`fuse_client` 0058 Unique_Element_Class
+ * `define`, 0056 Element_Wrapper_Class `#palette:`).
+ *
+ * `#systemMac`'s tail is the Mac grey ramp — 245 (238,238,238), 246
+ * (221,221,221), 247 (187,187,187), 250 (119,119,119), 253 (34,34,34), 254
+ * (17,17,17), 255 (0,0,0). That is exactly the ramp hh_interface's
+ * `info_plate` diamond is authored against (247 = body, 250 = shaded facet,
+ * 255 = outline) while the member's OWN palette (`interface palette`, member 3)
+ * holds black at 246-255 — so with the symbol unresolved the plate stayed pure
+ * black instead of grey.
+ */
+const SYSTEM_MAC_PALETTE: number[][] = hexPalette(
+  'ffffffffffccffff99ffff66ffff33ffff00ffccffffccccffcc99ffcc66ffcc33ffcc00ff99ffff99ccff9999ff9966ff9933ff9900ff66ffff66ccff6699ff6666ff6633ff6600ff33ffff33ccff3399ff3366ff3333ff3300ff00ffff00ccff0099ff0066ff0033ff0000ccffffccffccccff99ccff66ccff33ccff00ccccffcccccccccc99cccc66cccc33cccc00cc99ffcc99cccc9999cc9966cc9933cc9900cc66ffcc66cccc6699cc6666cc6633cc6600cc33ffcc33cccc3399cc3366' +
+  'cc3333cc3300cc00ffcc00cccc0099cc0066cc0033cc000099ffff99ffcc99ff9999ff6699ff3399ff0099ccff99cccc99cc9999cc6699cc3399cc009999ff9999cc9999999999669999339999009966ff9966cc9966999966669966339966009933ff9933cc9933999933669933339933009900ff9900cc99009999006699003399000066ffff66ffcc66ff9966ff6666ff3366ff0066ccff66cccc66cc9966cc6666cc3366cc006699ff6699cc6699996699666699336699006666ff6666cc' +
+  '6666996666666666336666006633ff6633cc6633996633666633336633006600ff6600cc66009966006666003366000033ffff33ffcc33ff9933ff6633ff3333ff0033ccff33cccc33cc9933cc6633cc3333cc003399ff3399cc3399993399663399333399003366ff3366cc3366993366663366333366003333ff3333cc3333993333663333333333003300ff3300cc33009933006633003333000000ffff00ffcc00ff9900ff6600ff3300ff0000ccff00cccc00cc9900cc6600cc3300cc00' +
+  '0099ff0099cc0099990099660099330099000066ff0066cc0066990066660066330066000033ff0033cc0033990033660033330033000000ff0000cc000099000066000033ee0000dd0000bb0000aa000088000077000055000044000022000011000000ee0000dd0000bb0000aa000088000077000055000044000022000011000000ee0000dd0000bb0000aa000088000077000055000044000022000011eeeeeeddddddbbbbbbaaaaaa888888777777555555444444222222111111000000',
+);
+
+const SYSTEM_WIN_PALETTE: number[][] = hexPalette(
+  'ffffff00ffffff00ff0000ffffff0000ff00ff0000808080a0a0a4fffbf0333333996600336633003399cc00ff880000ffcc66ff99ccddddddff9900ff66ffff66ccff6699ff6666ff6633ff6600ff33ffff33ccff3399ff3366ff3333ff3300ff00ccff0099ff0066ff0033ccffffccffccccff99ccff66ccff33ccff00ccccffcccccccccc99cccc66cccc33cccc00cc99ffcc99cccc9999cc9966cc9933cc9900cc66ffcc66cccc6699cc6666cc6633cc6600cc33ffcc33cccc3399cc3366' +
+  'cc3333cc3300d408ffcc00cccc0099cc0066cc0033cc000099ffff99ffcc99ff9999ff6699ff3399ff0099ccff99cccc99cc9999cc6699cc3399cc009999ff9999cc9999999999669999339999009966ff9966cc996699996666996633a166009933ff9933cc9933999933669933339933009900ff9900cc99009999006699003399000066ffff66ffcc66ff9966ff6666ff3366ff0066ccff66cccc66cc9966cc6666cc3366cc006699ff6699cc6699996699666699336699006666ff6666cc' +
+  '6666996666666666336666006633ff6633cc6633996633666633336633006600ff6600cc66009966006666003366000033ffff33ffcc33ff9933ff6633ff3333ff0033ccff33cccc33cc9933cc6633cc3333cc003399ff3399cc3399993399663399333399003366ff3366cc336699336666336e333366003333ff3333cc33339933336633333b3333003300ff3300cc33009933006633003333000000ffcc00ff9900ff6600ff3300ccff00cccc00cc9900cc6600cc3300cc00' +
+  '0099ff0099cc0099990099660099330099000066ff0066cc0066990066660066330066000033ff0033cc0033a10033660033330033000000cc000099000066000033ee0000dd0000aa000090000077000055000044000022000011000000ee0000dd0000aa000088000077000055000044000022000011000000ee0000dd0000aa000088000077000055000044000022000011222230ff9999ffccff99d4ff99d499ffff99f0f0f0a4c8f0c0dcc0c0c0c000bfbfbf00bf0000bfbfbf0000bf00bf0000000000',
+);
 import { bakeModeForInk, inkUsesPixelHitTest } from '../stage/matte.js';
 import { mp3DurationMs } from './mp3.js';
 import { soundPlaybackRange, type SoundPlaybackOptions } from './audio.js';
@@ -74,6 +137,8 @@ export interface ChannelVisual {
   maskRegX?: number;
   maskRegY?: number;
   bgColor?: string | null;
+  /** Width in pixels of the line around a field's box. */
+  border?: number;
   alignment?: string;
   wordWrap?: boolean;
   clipToBox?: boolean;
@@ -141,6 +206,8 @@ export interface StageAdapter {
    * click leaves the caret where focus parked it (after the text).
    */
   caretIndexAt?(channel: number, x: number, y: number): number | null;
+  /** The offset one displayed line up or down from `index`, or at an end of its line. */
+  caretMove?(channel: number, index: number, to: 'up' | 'down' | 'home' | 'end'): number | null;
 }
 
 interface WindowData {
@@ -425,6 +492,13 @@ function wsScheme(): string {
   return proto === 'https:' ? 'wss' : 'ws';
 }
 
+/** `back`: the end that Shift+arrow or a drag moves is `start`, not `end`. */
+interface FieldSelection {
+  start: number;
+  end: number;
+  back?: boolean;
+}
+
 interface NetRequest {
   url: string;
   done: boolean;
@@ -436,11 +510,18 @@ interface NetRequest {
   bytesTotal?: number;
   rampFrames?: number;
   awaitingFinish?: boolean;
+  /** One of the casts the variables file lists: finishes in the order asked for. */
+  inOrder?: boolean;
+  readyAt?: number;
 }
 
 const NET_RAMP_FRAMES = 24;
 
-const CAST_MEMBER_RE = /^--\s*Cast member:\s*(.*)$/m;
+/** Listed casts handed to the movie per frame. Taking one in runs its script
+ *  start-up code, so all fifty at once would freeze the loading screen. */
+const CASTS_PER_FRAME = 6;
+/** How long a cast that has arrived waits for an earlier one that has not. */
+const CAST_ORDER_WAIT_MS = 3000;
 
 interface WebPageGlobal {
   open?: (url: string, target?: string) => unknown;
@@ -513,6 +594,15 @@ export interface PageHost {
   open(url: string, target: string): void;
 }
 
+/** `the X` properties whose assignment must drop the per-frame `the` cache. */
+const THE_CACHE_INVALIDATING = new Set([
+  'frame', 'frametempo', 'stage', 'stageleft', 'stageright', 'stagetop', 'stagebottom',
+  'tracescript', 'tracelogfile', 'title', 'runmode', 'platform', 'exitlock', 'debugplaybackenabled',
+  'itemdelimiter', 'moviepath', 'lastchannel', 'alerthook',
+  'key', 'keypressed', 'keycode',
+  'floatprecision', 'maxinteger',
+]);
+
 export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHostApi {
   casts: CastLib[] = [];
   castByName = new Map<string, CastLib>();
@@ -543,14 +633,21 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
   mouseDownChannel = 0;
   doubleClick = false;
   private lastMouseDownTime = 0;
+  /** Where the last mouseDown landed (`the clickLoc`). */
+  private clickH = 0;
+  private clickV = 0;
   _stopEventPending = false;
+  /** Set by `pass()`: the key goes on to the field after the movie's handler. */
+  _passed = false;
   onCastLoaded?: (castName: string) => void;
   keyboardFocusSprite = 0;
   /** Per-member editable-field caret/selection (see fieldSelection). */
-  private fieldSelections = new Map<number, { start: number; end: number }>();
+  private fieldSelections = new Map<number, FieldSelection>();
   /** The press that may be dragging a selection inside a field. */
   private fieldDrag: { channel: number; anchor: number } | null = null;
   lastKey = '';
+  private randomSeed = 0;
+  private editShortcutsEnabled = 1;
   lastKeyCode = 0;
   /** When the last key was PRESSED, for `the lastKey`. Director defines that
    *  player property as "the time in ticks (1 tick = 1/60 of a second) since the
@@ -566,7 +663,9 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
   lastKeyAt = Date.now();
   keyDownActive = false;
   keyPressed = '';
-  private heldKeys: string[] = [];
+  /** Keys that are down, by browser key code: the character can change between
+   *  the press and the release (Shift let go first). */
+  private heldKeys = new Map<number, string>();
   floatPrecision = 4;
   shiftDown = false;
   optionDown = false;
@@ -583,7 +682,6 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
   private _stageComposite: LImage | null = null;
   movieConfig: MovieConfig | null = null;
   castList: CastListEntry[] | null = null;
-  currentPalette: number[][] | null = null;
   lastChannel = 1006;
   alertHookValue: LVal = 0;
   private timeouts: { obj: LObject; due: number; period: number; handler: string; target: LObject }[] = [];
@@ -609,15 +707,6 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
   private paletteCache = new Map<string, number[][]>();
   private theCache = new Map<string, LVal>();
   private theCacheFrame = -1;
-
-  private getTheCacheKey(head: string, chain: TheSegment[]): string {
-    let key = head.toLowerCase();
-    for (const seg of chain) {
-      key += '|' + seg.name.toLowerCase();
-      if (seg.arg) key += ':' + JSON.stringify(seg.arg);
-    }
-    return key;
-  }
 
   private readPalette(loader: BundleLoader, path: string): number[][] | undefined {
     const cached = this.paletteCache.get(path);
@@ -867,16 +956,17 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
         }
         case 'bitmap':
           member.raw = loader.readBytes(entry.file);
-          if (entry.palRel) {
-            const pal = this.readPalette(loader, entry.palRel);
-            if (pal !== undefined) member.palette = pal;
+          // A true-colour frame's companion is only its storage table (kept for
+          // runtimes that predate the flag), not a palette the member has.
+          if (entry.palRel && !(member.raw && isTruecolorPix8(member.raw))) {
+            const palRel = entry.palRel;
+            member.setPaletteSource(() => this.readPalette(loader, palRel));
           }
           break;
         case 'palette': {
           const pal = this.readPalette(loader, entry.file);
           if (pal !== undefined) {
             member.palette = pal;
-            if (member.palette.length > 0) this.currentPalette = member.palette;
           }
           break;
         }
@@ -1377,7 +1467,14 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
     }
   }
 
+  /** The last `the milliSeconds` answered, and the least the next one may be. */
+  private clock = 0;
+  private clockFloor = 0;
+
   registerTimeout(obj: LObject, period: number, handler: string, target: LObject): void {
+    // The movie names its timers after `the milliSeconds` and finds them again by
+    // name: a second one in the same millisecond would replace the first.
+    if (this.clock > 0 && obj.scriptName.endsWith(String(this.clock))) this.clockFloor = this.clock + 1;
     this.timeouts.push({ obj, due: Date.now() + period, period, handler, target });
   }
 
@@ -1634,11 +1731,18 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
       }
       this.mouseDownChannel = channel;
       const now = Date.now();
-      this.doubleClick = now - this.lastMouseDownTime < 500;
-      this.lastMouseDownTime = now;
+      // The system's double click: two presses close in time AND place, and the
+      // press after one starts over. By time alone, walking with quick clicks
+      // over furniture that has states switched it on instead of walking.
+      this.doubleClick =
+        now - this.lastMouseDownTime < 500 && Math.abs(x - this.clickH) <= 4 && Math.abs(y - this.clickV) <= 4;
+      this.lastMouseDownTime = this.doubleClick ? 0 : now;
+      this.clickH = x;
+      this.clickV = y;
       this.clickOnChannel = this.hitSpriteAt(x, y);
+      const hadFocus = this.keyboardFocusSprite;
       this.focusFieldAt(channel);
-      this.beginFieldPress(channel, x, y);
+      this.beginFieldPress(channel, x, y, hadFocus);
     }
     if (type === 'mouseUp') {
       this.mouseButton = 'up';
@@ -1714,13 +1818,13 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
       this.controlDown ||
       this.commandDown ||
       this.keyDownActive ||
-      this.heldKeys.length > 0;
+      this.heldKeys.size > 0;
     this.shiftDown = false;
     this.optionDown = false;
     this.controlDown = false;
     this.commandDown = false;
     this.keyDownActive = false;
-    this.heldKeys = [];
+    this.heldKeys.clear();
     this.keyPressed = '';
     return changed || hadKeys;
   }
@@ -1730,14 +1834,21 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
     if (keyCode === 8) return '\b';
     if (keyCode === 9) return '\t';
     if (keyCode === 27) return '';
+    if (key === 'Delete') return '\x7F';
     if (key === 'ArrowUp') return '\x1E';
     if (key === 'ArrowDown') return '\x1F';
     if (key === 'ArrowLeft') return '\x1C';
     if (key === 'ArrowRight') return '\x1D';
-    return key;
+    // `F5`, `Home`, `Dead`: names of keys, not characters.
+    return [...key].length === 1 ? key : '';
   }
 
-  dispatchKeyEvent(type: 'keyDown' | 'keyUp', key: string, keyCode: number, mods?: { shift?: boolean; alt?: boolean; ctrl?: boolean; meta?: boolean }): void {
+  dispatchKeyEvent(
+    type: 'keyDown' | 'keyUp',
+    key: string,
+    keyCode: number,
+    mods?: { shift?: boolean; alt?: boolean; ctrl?: boolean; meta?: boolean; numpad?: boolean },
+  ): void {
     if (mods) {
       this.shiftDown = !!mods.shift;
       this.optionDown = !!mods.alt;
@@ -1745,6 +1856,13 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
       this.commandDown = !!mods.meta;
     }
     const down = type === 'keyDown';
+    // A modifier is a state the movie can ask for. Alone it is not a key press:
+    // Shift must not tell the room that somebody started typing.
+    if (MODIFIER_KEYS.has(key)) {
+      // macOS does not report the release of a key let go while Cmd is down.
+      if (key === 'Meta' && !down) this.releaseHeldKeys();
+      return;
+    }
     this._stopEventPending = false;
     const dKey = this.directorKeyChar(key, keyCode);
     this.lastKey = dKey;
@@ -1752,77 +1870,87 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
     // keyUp must not refresh it: the corpus uses the gate as a one-shot debounce
     // and would otherwise act again on the release of the key it just consumed.
     if (down) this.lastKeyAt = Date.now();
-    this.lastKeyCode = WEB_TO_DIRECTOR_KEYCODE[keyCode] ?? keyCode;
+    this.lastKeyCode = keyCode === 13 && mods?.numpad ? 76 : WEB_TO_DIRECTOR_KEYCODE[keyCode] ?? NO_KEYCODE;
     this.keyDownActive = down;
-    if (down) {
-      if (dKey !== '' && !this.heldKeys.includes(dKey)) this.heldKeys.push(dKey);
-      this.keyPressed = this.heldKeys.length ? this.heldKeys[this.heldKeys.length - 1] : '';
-    } else {
-      const idx = this.heldKeys.lastIndexOf(dKey);
-      if (idx >= 0) this.heldKeys.splice(idx, 1);
-      this.keyPressed = this.heldKeys.length ? this.heldKeys[this.heldKeys.length - 1] : '';
-    }
+    if (!down) this.heldKeys.delete(keyCode);
+    else if (dKey !== '' && !this.heldKeys.has(keyCode)) this.heldKeys.set(keyCode, dKey);
+    this.keyPressed = [...this.heldKeys.values()].pop() ?? '';
     const focus = this.keyboardFocusSprite;
     if (focus <= 0 || focus >= this.channels.length) return;
+    // Select all, copy, cut and paste belong to the field (embed.ts drives the
+    // clipboard half). The movie does not see them: its chat bar empties itself
+    // on Cmd+C and Cmd+V. Option is NOT a command modifier: on macOS it composes
+    // the character (Option+p is `π`) and on Windows AltGr reports ctrl+alt, and
+    // both must type.
+    const mod = !(this.controlDown && this.optionDown) && (this.commandDown || this.controlDown);
+    if (mod && /^[acvx]$/i.test(key) && this.focusedFieldMember()) {
+      if (down && key.toLowerCase() === 'a') this.selectAllFocusedField();
+      return;
+    }
+    // "An on keyDown handler attached to the field must include the pass command
+    // for the key to appear in the field" (drmx2004:6821).
+    const list = this.channels[focus].scriptInstanceList;
+    const trapped =
+      list instanceof LList && list.items.some((o) => o instanceof LObjectClass && this.interp.hasHandler(o, 'keydown'));
+    this._passed = false;
     this.dispatchToChannelHandlers(focus, down ? 'keydown' : 'keyup', []);
-    if (this._stopEventPending || !down) {
-      this._stopEventPending = false;
-      return;
-    }
-    const member = this.channels[focus].member;
-    if (!member) return;
-    if (member.kind !== 'text' || !member.textProps?.get('editable')) return;
-    // The shortcuts (Cmd/Ctrl+A/C/X/V) belong to the browser layer for the
-    // clipboard half — embed.ts drives it from the key press — and to Director
-    // here for select-all. A HELD COMMAND modifier must never reach the
-    // insertion branch: that is how `the keyboardFocusSprite` getting the focus
-    // made Ctrl+A type an `a` and Ctrl+V a `v`. Option is NOT a command
-    // modifier here: on macOS it composes the character (Option+p is `π`) and on
-    // Windows AltGr reports ctrl+alt — both must still type, which is how the
-    // corpus's alt-code characters (U193) get in.
-    const altGraph = this.controlDown && this.optionDown;
-    const mod = !altGraph && (this.commandDown || this.controlDown);
-    if (mod && key.length === 1 && key.toLowerCase() === 'a') {
-      this.selectAllFocusedField();
-      this._stopEventPending = false;
-      return;
-    }
-    if (mod) {
-      this._stopEventPending = false;
-      return;
-    }
-    const current = toLingoString(member.text ?? '');
-    const sel = this.fieldSelection(member, current);
-    const n = current.length;
-    const moveCaret = (at: number): void => this.setFieldSelection(member, at, at);
-    if (keyCode === 8) {
-      // Backspace: delete the selection, else the character before the caret.
-      if (sel.start !== sel.end) this.deleteFieldSelection(member);
-      else if (sel.start > 0) {
-        this.replaceFieldText(member, current.slice(0, sel.start - 1) + current.slice(sel.start));
-        moveCaret(sel.start - 1);
-      }
-    } else if (key === 'Delete' || keyCode === 46) {
-      if (sel.start !== sel.end) this.deleteFieldSelection(member);
-      else if (sel.start < n) {
-        this.replaceFieldText(member, current.slice(0, sel.start) + current.slice(sel.start + 1));
-        moveCaret(sel.start);
-      }
-    } else if (key === 'ArrowLeft') {
-      moveCaret(sel.start === sel.end ? Math.max(0, sel.start - 1) : sel.start);
-    } else if (key === 'ArrowRight') {
-      moveCaret(sel.start === sel.end ? Math.min(n, sel.end + 1) : sel.end);
-    } else if (key === 'ArrowUp' || key === 'Home') {
-      // Single-line fields: Director climbs to the first line, i.e. the start.
-      moveCaret(0);
-    } else if (key === 'ArrowDown' || key === 'End') {
-      moveCaret(n);
-    } else if (key.length === 1 && keyCode >= 32) {
-      // Director inserts at the insertion point and the highlight is replaced.
-      this.replaceFieldText(member, current.slice(0, sel.start) + key + current.slice(sel.end));
-      moveCaret(sel.start + 1);
-    }
+    const handled = this._stopEventPending || (trapped && !this._passed);
     this._stopEventPending = false;
+    if (handled || !down || mod) return;
+    const member = this.channels[focus].member;
+    if (member?.kind === 'text' && asNum(member.textProps?.get('editable') ?? 0)) this.editField(focus, member, key, keyCode);
+  }
+
+  private releaseHeldKeys(): void {
+    this.heldKeys.clear();
+    this.keyPressed = '';
+  }
+
+  /** What Director's own field editor does with a key the movie let pass. */
+  private editField(channel: number, member: Member, key: string, keyCode: number): void {
+    const text = toLingoString(member.text ?? '');
+    const sel = this.fieldSelection(member, text);
+    const caret = sel.back ? sel.start : sel.end;
+    const move = (at: number): void => {
+      if (this.shiftDown) this.setFieldSelection(member, sel.back ? sel.end : sel.start, at);
+      else this.setFieldSelection(member, at, at);
+    };
+    const byLine = (to: 'up' | 'down' | 'home' | 'end', otherwise: number): void =>
+      move(this.adapter?.caretMove?.(channel, caret, to) ?? otherwise);
+    const selected = sel.start !== sel.end;
+    if (keyCode === 8 || key === 'Delete') {
+      if (selected) {
+        this.deleteFieldSelection(member);
+        return;
+      }
+      const from = keyCode === 8 ? stepBack(text, caret) : caret;
+      const to = keyCode === 8 ? caret : stepOn(text, caret);
+      if (from === to) return;
+      this.replaceFieldText(member, text.slice(0, from) + text.slice(to));
+      this.setFieldSelection(member, from, from);
+    } else if (key === 'ArrowLeft') move(selected && !this.shiftDown ? sel.start : stepBack(text, caret));
+    else if (key === 'ArrowRight') move(selected && !this.shiftDown ? sel.end : stepOn(text, caret));
+    else if (key === 'ArrowUp') byLine('up', 0);
+    else if (key === 'ArrowDown') byLine('down', text.length);
+    else if (key === 'Home') byLine('home', 0);
+    else if (key === 'End') byLine('end', text.length);
+    else if (keyCode === 9) {
+      if (asNum(member.textProps?.get('autotab') ?? 0)) this.focusNextField(channel);
+    } else if (keyCode === 13) {
+      if (asNum(member.wordWrap ?? 0) === 1) this.insertFocusedFieldText('\r');
+    } else if ([...key].length === 1) this.insertFocusedFieldText(key);
+  }
+
+  /** autoTab: "Tabbing order depends on sprite number order" (drmx2004:25895). */
+  private focusNextField(channel: number): void {
+    const n = this.channels.length;
+    const step = this.shiftDown ? n - 1 : 1;
+    for (let c = (channel + step) % n; c !== channel; c = (c + step) % n) {
+      const { member, visible } = this.channels[c];
+      if (c === 0 || visible !== 1 || member?.kind !== 'text' || !asNum(member.textProps?.get('editable') ?? 0)) continue;
+      this.setKeyboardFocus(c);
+      return;
+    }
   }
 
   /**
@@ -1839,7 +1967,7 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
    * (drmx2004_scripting_ref.txt:39400: `selStart = 3`, `selEnd = 5` selects
    * "cde" from "abcdefg").
    */
-  private fieldSelection(member: Member, text: string): { start: number; end: number } {
+  private fieldSelection(member: Member, text: string): FieldSelection {
     const key = this.memberGlobalNum(member.castLibNumber, member.number);
     const n = text.length;
     const stored = this.fieldSelections.get(key);
@@ -1850,10 +1978,11 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
     return sel;
   }
 
-  private setFieldSelection(member: Member, start: number, end: number): void {
+  /** Select from `anchor`, which stays put, to `head`, where the caret goes. */
+  private setFieldSelection(member: Member, anchor: number, head: number): void {
     const key = this.memberGlobalNum(member.castLibNumber, member.number);
-    const s = Math.max(0, Math.min(start, end));
-    this.fieldSelections.set(key, { start: s, end: Math.max(s, end) });
+    const start = Math.max(0, Math.min(anchor, head));
+    this.fieldSelections.set(key, { start, end: Math.max(start, anchor, head), back: head < anchor });
   }
 
   private replaceFieldText(member: Member, text: string): void {
@@ -1892,7 +2021,7 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
    * character is (StageAdapter.caretIndexAt); with no answer the caret stays
    * where the focus parked it, which is the pre-existing behaviour.
    */
-  private beginFieldPress(channel: number, x: number, y: number): void {
+  private beginFieldPress(channel: number, x: number, y: number, hadFocus: number): void {
     this.fieldDrag = null;
     const m = this.focusedFieldMember();
     if (!m || channel !== this.keyboardFocusSprite) return;
@@ -1900,8 +2029,16 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
     if (idx === null || idx === undefined) return;
     const text = toLingoString(m.text ?? '');
     const at = Math.max(0, Math.min(text.length, Math.round(idx)));
-    this.setFieldSelection(m, at, at);
-    this.fieldDrag = { channel, anchor: at };
+    if (this.doubleClick) {
+      const from = at - /[\p{L}\p{N}_']*$/u.exec(text.slice(0, at))![0].length;
+      const to = at + /^[\p{L}\p{N}_']*/u.exec(text.slice(at))![0].length;
+      this.setFieldSelection(m, from, to);
+      return;
+    }
+    const sel = this.fieldSelection(m, text);
+    const anchor = !this.shiftDown || hadFocus !== channel ? at : sel.back ? sel.end : sel.start;
+    this.setFieldSelection(m, anchor, at);
+    this.fieldDrag = { channel, anchor };
   }
 
   /** Extend the drag selection to the character under the pointer. */
@@ -1916,7 +2053,7 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
     if (idx === null || idx === undefined) return;
     const text = toLingoString(m.text ?? '');
     const at = Math.max(0, Math.min(text.length, Math.round(idx)));
-    this.setFieldSelection(m, Math.min(drag.anchor, at), Math.max(drag.anchor, at));
+    this.setFieldSelection(m, drag.anchor, at);
   }
 
   private setKeyboardFocus(channel: number): void {
@@ -1997,9 +2134,10 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
 
   /** Paste/insert text at the insertion point (the selection is replaced).
    *  False when no editable field holds the keyboard. */
-  insertFocusedFieldText(text: string): boolean {
+  insertFocusedFieldText(typed: string): boolean {
     const m = this.focusedFieldMember();
-    if (!m || !text) return false;
+    if (!m || !typed) return false;
+    const text = typed.replace(/\r\n|\r|\n/g, asNum(m.wordWrap ?? 0) === 1 ? '\r' : ' ');
     const current = toLingoString(m.text ?? '');
     const sel = this.fieldSelection(m, current);
     this.replaceFieldText(m, current.slice(0, sel.start) + text + current.slice(sel.end));
@@ -2009,12 +2147,12 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
   }
 
   /** The focused field's caret/selection, for the stage's caret + highlight. */
-  focusedFieldEditState(): { member: Member; text: string; start: number; end: number } | null {
+  focusedFieldEditState(): { member: Member; text: string; start: number; end: number; caret: number; wrap: boolean } | null {
     const m = this.focusedFieldMember();
     if (!m) return null;
     const text = toLingoString(m.text ?? '');
     const sel = this.fieldSelection(m, text);
-    return { member: m, text, start: sel.start, end: sel.end };
+    return { member: m, text, start: sel.start, end: sel.end, caret: sel.back ? sel.start : sel.end, wrap: asNum(m.wordWrap ?? 0) === 1 };
   }
 
   private dispatchToChannelHandlers(channel: number, handler: string, args: LVal[]): void {
@@ -2102,7 +2240,7 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
     if (number === 0) return null;
     const current = this.interp.currentScript;
     if (current) {
-      for (const [name, hit] of this.scriptsByName) {
+      for (const hit of this.scriptsByName.values()) {
         if (hit.script === current && hit.member.castLibNumber !== 0) {
           const cast = this.casts[hit.member.castLibNumber - 1];
           const local = cast?.members.get(number);
@@ -2190,7 +2328,15 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
       const ref = this.getMember(Math.round(value));
       if (ref) member = this.memberFor(ref);
     } else if (value instanceof LSymbol) {
-      if (String(value.name).toLowerCase() === 'grayscale') return GRAYSCALE_PALETTE;
+      // A palette NAMED as a symbol rather than referenced as a member: the
+      // corpus's window/room elements carry `#palette: #systemMac` (and
+      // `#grayscale`, `#systemWin`) and the element wrapper pushes the symbol
+      // straight onto the art (`pimage.paletteRef = pPalette`), so the symbol
+      // is the only route to a built-in table.
+      const named = String(value.name).toLowerCase().replace(/[\s_-]+/g, '');
+      if (named === 'grayscale') return GRAYSCALE_PALETTE;
+      if (named === 'systemmac') return SYSTEM_MAC_PALETTE;
+      if (named === 'systemwin') return SYSTEM_WIN_PALETTE;
       return null;
     }
     return member?.palette ?? null;
@@ -2364,9 +2510,12 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
 
   getThe(head: string, chain: TheSegment[]): LVal {
     const h = head.toLowerCase();
-    const cacheKey = this.getTheCacheKey(head, chain);
-    const cached = this.theCache.get(cacheKey);
-    if (cached !== undefined) return cached;
+    // Only chain-free properties are ever cached, so only they are looked up
+    // (a chained read used to JSON.stringify its argument AST for a sure miss).
+    if (chain.length === 0) {
+      const cached = this.theCache.get(h);
+      if (cached !== undefined) return cached;
+    }
 
     let result: LVal = VOID;
     let cacheable = false;
@@ -2394,7 +2543,7 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
         case 'paramcount': result = this.interp.currentArgs().length; break;
         case 'lastchannel': result = this.lastChannel; cacheable = true; break;
         case 'alerthook': result = this.alertHookValue; cacheable = true; break;
-        case 'clickloc': result = new LPointClass(0, 0); break;
+        case 'clickloc': result = new LPointClass(this.clickH, this.clickV); break;
         case 'clickon': result = this.clickOnChannel; break;
         case 'doubleclick': result = this.doubleClick ? 1 : 0; break;
         case 'mousedown': result = this.mouseButton === 'down' ? 1 : 0; break;
@@ -2456,8 +2605,11 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
           break;
         }
         case 'seconds': result = Math.floor(Date.now() / 1000); break;
-        case 'ticks': result = Math.floor(Date.now() / 60); break;
-        case 'milliseconds': result = Date.now(); break;
+        case 'ticks': result = Math.floor(Date.now() / (1000 / 60)); break;
+        case 'result': result = this.interp.lastResult; break;
+        case 'randomseed': result = this.randomSeed; break;
+        case 'editshortcutsenabled': result = this.editShortcutsEnabled; break;
+        case 'milliseconds': result = this.clock = Math.max(Date.now(), this.clockFloor); break;
         // TICKS (1/60 s), not milliseconds: `timer` is the Director stopwatch and
         // the corpus converts seconds to it with `* 60` (hh_room_orient/0122
         // `if the timer < pLightSwitchTimer + tTime * 60`) and compares it with
@@ -2550,65 +2702,71 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
       const seg0 = chain[0];
       const subjectE = seg0.arg ?? (chain.length === 1 ? { kind: 'ident', name: seg0.name } as Expr : undefined);
       if (subjectE) {
-        const subject = this.evalExprNode(subjectE);
-        if (subject instanceof LMemberRefClass) {
-          result = this.getMemberProp(subject, head);
-        } else if (h === 'image' && subject instanceof LMemberRefClass) {
-          const member = this.memberFor(subject);
-          result = member ? this.memberImage(member) : new LImage(0, 0);
-        } else if (subject instanceof LSpriteRefClass) {
-          result = this.getSpriteProp(subject, head);
-        } else if (subject instanceof LImage) {
-          switch (h) {
-            case 'rect': result = new LRectClass(0, 0, subject.width, subject.height); break;
-            case 'depth': result = subject.depth ?? 32; break;
-            case 'width': result = subject.width; break;
-            case 'height': result = subject.height; break;
-            case 'paletteref': result = subject.paletteRef ?? VOID; break;
-            case 'usealpha': result = subject.useAlpha ? 1 : 0; break;
-            default: result = VOID;
-          }
-        } else if (subject instanceof LObjectClass) {
-          let cur: LObjectClass | null = subject;
-          let hops = 0;
-          while (cur) {
-            if (cur.script && scriptPropsLower(cur.script).has(h)) {
-              if (cur.props.has(head)) { result = cur.props.get(head)!; break; }
-              if (cur.props.has(h)) { result = cur.props.get(h)!; break; }
-              result = VOID; break;
-            }
-            if (++hops > 32) break;
-            const anc = cur.props.get('ancestor');
-            cur = anc instanceof LObjectClass ? anc : null;
-          }
-          if (result === VOID) {
-            if (subject.props.has(head)) result = subject.props.get(head)!;
-            else if (subject.props.has(h)) result = subject.props.get(h)!;
-            else result = VOID;
-          }
-        } else if (subject instanceof LPropListClass) {
-          const k = subject.props.has(head) ? head : subject.props.has(h) ? h : undefined;
-          result = k !== undefined ? subject.props.get(k) ?? VOID : VOID;
-        } else if (subject instanceof LCastLibRefClass) {
-          if (h === 'number') result = subject.number;
-          else if (h === 'name') result = subject.name;
-          else result = VOID;
-        } else if (subject instanceof LPointClass) {
-          if (h === 'loch') result = subject.locH;
-          else if (h === 'locv') result = subject.locV;
-          else result = VOID;
-        } else if (h === 'rollover') {
-          result = this.rollover();
-        } else {
-          result = VOID;
-        }
+        result = this.theOf(head, h, this.evalExprNode(subjectE));
       } else {
         this.warn(`the ${head} of ...: unsupported [${chain.map((s) => s.name + (s.arg ? '(arg)' : '')).join(' <- ')}]`);
         result = VOID;
       }
     }
 
-    if (cacheable) this.theCache.set(cacheKey, result);
+    if (cacheable) this.theCache.set(h, result);
+    return result;
+  }
+
+  /** `the <head> of <subject>` for an already evaluated subject. */
+  theOf(head: string, h: string, subject: LVal): LVal {
+    let result: LVal = VOID;
+    if (subject instanceof LMemberRefClass) {
+      result = this.getMemberProp(subject, head);
+    } else if (h === 'image' && subject instanceof LMemberRefClass) {
+      const member = this.memberFor(subject);
+      result = member ? this.memberImage(member) : new LImage(0, 0);
+    } else if (subject instanceof LSpriteRefClass) {
+      result = this.getSpriteProp(subject, head);
+    } else if (subject instanceof LImage) {
+      switch (h) {
+        case 'rect': result = new LRectClass(0, 0, subject.width, subject.height); break;
+        case 'depth': result = subject.depth ?? 32; break;
+        case 'width': result = subject.width; break;
+        case 'height': result = subject.height; break;
+        case 'paletteref': result = subject.paletteRef ?? VOID; break;
+        case 'usealpha': result = subject.useAlpha ? 1 : 0; break;
+        default: result = VOID;
+      }
+    } else if (subject instanceof LObjectClass) {
+      let cur: LObjectClass | null = subject;
+      let hops = 0;
+      while (cur) {
+        if (cur.script && scriptPropsLower(cur.script).has(h)) {
+          if (cur.props.has(head)) { result = cur.props.get(head)!; break; }
+          if (cur.props.has(h)) { result = cur.props.get(h)!; break; }
+          result = VOID; break;
+        }
+        if (++hops > 32) break;
+        const anc = cur.props.get('ancestor');
+        cur = anc instanceof LObjectClass ? anc : null;
+      }
+      if (result === VOID) {
+        if (subject.props.has(head)) result = subject.props.get(head)!;
+        else if (subject.props.has(h)) result = subject.props.get(h)!;
+        else result = VOID;
+      }
+    } else if (subject instanceof LPropListClass) {
+      const k = subject.props.has(head) ? head : subject.props.has(h) ? h : undefined;
+      result = k !== undefined ? subject.props.get(k) ?? VOID : VOID;
+    } else if (subject instanceof LCastLibRefClass) {
+      if (h === 'number') result = subject.number;
+      else if (h === 'name') result = subject.name;
+      else result = VOID;
+    } else if (subject instanceof LPointClass) {
+      if (h === 'loch') result = subject.locH;
+      else if (h === 'locv') result = subject.locV;
+      else result = VOID;
+    } else if (h === 'rollover') {
+      result = this.rollover();
+    } else {
+      result = VOID;
+    }
     return result;
   }
 
@@ -2624,6 +2782,15 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
         break;
       case 'itemdelimiter':
         this.itemDelim = toLingoString(value);
+        break;
+      // Kept for the scripts that save and restore it. `random()` is not seeded
+      // from it: Director's sequence cannot be reproduced, and the login key
+      // generator seeds with the clock, which would only make its key guessable.
+      case 'randomseed':
+        this.randomSeed = Math.round(asNum(value));
+        break;
+      case 'editshortcutsenabled':
+        this.editShortcutsEnabled = asNum(value) === 0 ? 0 : 1;
         break;
       case 'alerthook':
         this.alertHookValue = value;
@@ -2673,20 +2840,12 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
         this.warn(`set the ${head}: unsupported`);
     }
     // Invalidate cache for settable properties that we cache
-    const cacheableSetKeys = new Set([
-      'frame', 'frametempo', 'stage', 'stageleft', 'stageright', 'stagetop', 'stagebottom',
-      'tracescript', 'tracelogfile', 'title', 'runmode', 'platform', 'exitlock', 'debugplaybackenabled',
-      'itemdelimiter', 'moviepath', 'lastchannel', 'alerthook',
-      'key', 'keypressed', 'keycode',
-      'floatprecision', 'maxinteger',
-    ]);
-    if (cacheableSetKeys.has(h)) this.theCache.clear();
+    if (THE_CACHE_INVALIDATING.has(h)) this.theCache.clear();
   }
 
   private localHandlerIndex = new WeakMap<Script, { handlers: Handler[]; length: number; byName: Map<string, GlobalHandlerRef> }>();
 
-  resolveGlobalHandler(name: string): GlobalHandlerRef | null {
-    const lower = name.toLowerCase();
+  resolveGlobalHandler(name: string, lower = name.toLowerCase()): GlobalHandlerRef | null {
     const current = this.interp.currentScript;
     if (current) {
       let index = this.localHandlerIndex.get(current);
@@ -2791,8 +2950,8 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
     this.log(`go: frame ${n}`);
   }
 
-  builtin(name: string, args: LVal[], interp: Interpreter): LVal | undefined {
-    const fn = this.builtins.get(name.toLowerCase());
+  builtin(name: string, args: LVal[], interp: Interpreter, lower = name.toLowerCase()): LVal | undefined {
+    const fn = this.builtins.get(lower);
     if (fn) return fn(this, args, interp);
     return undefined;
   }
@@ -2927,7 +3086,7 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
     const line = lines[lineIdx] ?? '';
     let chars = 0;
     let w = 0;
-    for (const ch of line) {
+    for (const _ of line) {
       w = this.measureTextWidth(member, line.slice(0, chars + 1));
       if (w > targetX) break;
       chars++;
@@ -3000,6 +3159,13 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
       // hh_shared/0003:112, snowwar 0005:44, hh_cat_new/0045:31). Recognising the
       // name here just keeps it from being reported as `unsupported`.
       return VOID;
+    }
+    if (lower === 'intersects') {
+      const other = args[0] instanceof LSpriteRefClass ? args[0].channel : Math.round(asNum(args[0] ?? 0));
+      const a = this.getChannel(s.channel);
+      const b = this.getChannel(other);
+      if (!a || !b) return 0;
+      return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom ? 1 : 0;
     }
     this.warn(`sprite(${s.channel}).${name}(): unsupported`);
     return VOID;
@@ -3075,21 +3241,15 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
     return obj;
   }
 
-  adoptImagePalette(ref: LMemberRef): void {
-    const target = this.memberFor(ref);
-    if (target?.palette && target.palette.length > 0) this.currentPalette = target.palette;
-  }
-
+  /** A numbered colour, from the movie's palette. Habbo's movie names the
+   *  Windows system palette (`default_palette -1:-101`), and no cast changes it. */
   paletteColor(index: number): LColor {
     const raw = Math.round(index);
     if (raw >= 0 && raw <= 255) {
-      const pal = this.currentPalette;
-      const i = raw & 0xff;
-      if (pal && pal[i]) {
-        const [r, g, b] = pal[i];
-        return new LColor(r, g, b);
-      }
-      return new LColor(128, 128, 128);
+      const [r, g, b] = SYSTEM_WIN_PALETTE[raw];
+      const color = new LColor(r, g, b);
+      color.slot = raw;
+      return color;
     }
     return new LColor((raw >> 16) & 0xff, (raw >> 8) & 0xff, raw & 0xff);
   }
@@ -3115,7 +3275,7 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
     const w = ch.width ?? ch.member.width;
     const h = ch.height ?? ch.member.height;
     if (w <= 0 || h <= 0) return false;
-    if (this.mouseH < ch.left || this.mouseH > ch.right || this.mouseV < ch.top || this.mouseV > ch.bottom) return false;
+    if (this.mouseH < ch.left || this.mouseH >= ch.right || this.mouseV < ch.top || this.mouseV >= ch.bottom) return false;
     return this.spritePixelAccept(ch, w, h, this.mouseH, this.mouseV);
   }
 
@@ -3128,33 +3288,30 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
       const w = ch.width ?? member.width;
       const h = ch.height ?? member.height;
       if (w <= 0 || h <= 0) continue;
-      // Apply inverse transform for rotated/flipped sprites to get correct hit bounds
-      let tx = x;
-      let ty = y;
-      if (ch.rotation !== 0 || ch.skew !== 0 || ch.flipH === 1 || ch.flipV === 1) {
-        const inv = inverseDirectorTransformPoint(ch.rotation || 0, ch.skew || 0, ch.flipH, ch.flipV, ch.locH, ch.locV, x, y);
-        tx = inv.tx;
-        ty = inv.ty;
-      }
       const left = ch.locH - (member.regX ?? 0);
       const top = ch.locV - (member.regY ?? 0);
-      if (tx < left || tx > left + w || ty < top || ty > top + h) continue;
+      if (!spritePixelAt(ch, left, top, w, h, w, h, x, y)) continue;
       hits.push({ ch, z: ch.locZ, n: i });
     }
     let scriptedFallback = 0;
+    let unscripted = 0;
     hits.sort((a, b) => (b.z - a.z) || (b.n - a.n));
     for (const hit of hits) {
       if (scriptedFallback === 0 && hit.ch.isPointerTarget(true)) scriptedFallback = hit.n;
       const w = hit.ch.width ?? hit.ch.member!.width;
       const h = hit.ch.height ?? hit.ch.member!.height;
-      if (this.spritePixelAccept(hit.ch, w, h, x, y)) return hit.n;
+      if (this.spritePixelAccept(hit.ch, w, h, x, y)) {
+        // An unscripted sprite does not block a scripted one (see PixiStage.hitTest).
+        if (hit.ch.isPointerTarget(true)) return hit.n;
+        unscripted ||= hit.n;
+      }
     }
     // No candidate DISPLAYS anything at the point: a scripted sprite still owns
     // it by its rectangle (see PixiStage.hitTest). The Object Mover's ghost
     // carries its `#mouseDown` proc on the sprite, so a click on a transparent
     // pixel of its art must still reach it or placing silently does nothing.
     // Plain scenery keeps the pixel rule — a transparent hole is click-through.
-    return scriptedFallback;
+    return unscripted || scriptedFallback;
   }
 
   /**
@@ -3187,21 +3344,12 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
     const sw = Math.round(img.width);
     const sh = Math.round(img.height);
     if (sw < 1 || sh < 1) return true;
-    // Apply inverse transform for rotated/flipped sprites
-    let tx = x;
-    let ty = y;
-    if (ch.rotation !== 0 || ch.skew !== 0 || ch.flipH === 1 || ch.flipV === 1) {
-      const inv = inverseDirectorTransformPoint(ch.rotation || 0, ch.skew || 0, ch.flipH, ch.flipV, ch.locH, ch.locV, x, y);
-      tx = inv.tx;
-      ty = inv.ty;
-    }
     const left = ch.locH - (member.regX ?? 0);
     const top = ch.locV - (member.regY ?? 0);
-    const px = Math.round((tx - left) * (sw / Math.max(1, w)));
-    const py = Math.round((ty - top) * (sh / Math.max(1, h)));
-    if (px < 0 || py < 0 || px >= sw || py >= sh) return true;
+    const at = spritePixelAt(ch, left, top, w, h, sw, sh, x, y);
+    if (!at) return true;
     const data = img.ensure();
-    return data[(py * sw + px) * 4 + 3] !== 0;
+    return data[(at.py * sw + at.px) * 4 + 3] !== 0;
   }
 
   setRollover(n: number): void {
@@ -3251,14 +3399,31 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
 
 
   netGetNetText(url: string): number {
+    return this.netText('getNetText', url);
+  }
+
+  /** A property list is posted as a browser posts a form, a string as plain text
+   *  (drmx2004_scripting_ref.txt:18475). The reply is read like getNetText's. */
+  netPostNetText(url: string, data: LVal): number {
+    let body: string | URLSearchParams;
+    if (data instanceof LPropListClass) {
+      body = new URLSearchParams();
+      for (const [k, v] of data.props.entries()) body.append(k, toLingoString(v));
+    } else {
+      body = toLingoString(data);
+    }
+    return this.netText('postNetText', url, { method: 'POST', body });
+  }
+
+  private netText(call: string, url: string, init?: { method: string; body: string | URLSearchParams }): number {
     const id = ++this.netId;
     this.net.set(id, { url, done: false, error: 'OK', text: '' });
-    this.log(`net: getNetText(${url}) -> #${id}`);
+    this.log(`net: ${call}(${url}) -> #${id}`);
     if (typeof fetch === 'function') {
-      fetch(url).then(async (res) => {
+      (init ? fetch(url, init) : fetch(url)).then(async (res) => {
         const req = this.net.get(id);
         if (!req) return;
-        req.text = res.ok ? await res.text() : '';
+        req.text = this.noteAnnouncedCasts(res.ok ? await res.text() : '');
         req.error = res.ok ? 'OK' : `HTTP ${res.status}`;
         req.done = true;
         this.log(`net: done #${id} (${url}) ${req.text.length} chars`);
@@ -3274,6 +3439,44 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
       if (req) req.framesLeft = 3;
     }
     return id;
+  }
+
+  /** Casts a downloaded variables file says the movie will load, in order. */
+  private announcedCasts: string[] = [];
+  private announcedRoomCasts: string[] = [];
+  private listedCasts = new Set<string>();
+
+  /**
+   * `cast.entry.<n>=<name>` is the client's own list of the ~50 casts its
+   * CastLoad Manager is about to request, `room.cast.*` the ones the first room
+   * needs. Answers the text the movie gets to see: unless the hotel chose a
+   * number itself, with a `net.operation.count` that covers the whole list. The
+   * client's own is 3, plus one new request per frame and a 50 ms rest for every
+   * slot, which left it idle for two seconds with every cast already downloaded.
+   */
+  private noteAnnouncedCasts(text: string): string {
+    if (!text.includes('cast.entry.')) return text;
+    const entries = [...text.matchAll(/^[ \t]*cast\.entry\.(\d+)[ \t]*=[ \t]*([^\r\n]+?)[ \t]*$/gm)];
+    this.announcedCasts = entries.sort((a, b) => Number(a[1]) - Number(b[1])).map((m) => m[2]);
+    this.announcedRoomCasts = [...text.matchAll(/^[ \t]*room\.cast\.(?:private|(?:small\.)?\d+)[ \t]*=([^\r\n]*)$/gm)]
+      .flatMap((m) => m[1].match(/\w+/g) ?? []);
+    for (const name of [...this.announcedCasts, ...this.announcedRoomCasts]) this.listedCasts.add(name);
+    if (/^[ \t]*net\.operation\.count[ \t]*=/m.test(text)) return text;
+    return `${text}\rnet.operation.count=${this.announcedCasts.length + 10}\r`;
+  }
+
+  /**
+   * The movie just asked for the first announced cast: fetch the others from the
+   * same place now, and the room's once those are in.
+   */
+  private readAnnouncedAhead(name: string, url: string): void {
+    if (!this.announcedCasts.includes(name)) return;
+    const dirEnd = url.split('?')[0].lastIndexOf('/') + 1;
+    const from = (names: string[]) => names.map((n) => ({ name: n, urlHint: url.slice(0, dirEnd) + n }));
+    this.bundleLoader?.readAhead(from(this.announcedCasts.filter((n) => n !== name)));
+    this.bundleLoader?.readWhenIdle(from(this.announcedRoomCasts));
+    this.announcedCasts = [];
+    this.announcedRoomCasts = [];
   }
 
   getStreamStatus(id: number): LVal {
@@ -3315,7 +3518,7 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
 
   preloadNetThing(url: string): number {
     const id = ++this.netId;
-    const req = { url, done: false, error: 'OK', text: '', bytesSoFar: 0, bytesTotal: 100, rampFrames: NET_RAMP_FRAMES, awaitingFinish: false };
+    const req: NetRequest = { url, done: false, error: 'OK', text: '', bytesSoFar: 0, bytesTotal: 100, rampFrames: NET_RAMP_FRAMES, awaitingFinish: false };
     this.net.set(id, req);
     this.log(`net: preload(${url}) -> #${id}`);
     const name = this.castNameFromUrl(url);
@@ -3325,6 +3528,12 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
         req.done = true;
         this.log(`net: done #${id} (${url})`);
       } else {
+        this.readAnnouncedAhead(name, url);
+        if (this.listedCasts.has(name)) {
+          req.inOrder = true;
+          // The loading bar only moves while every download reports something.
+          req.bytesSoFar = 1;
+        }
         this.bundleLoader.loadCast(name, (soFar, total) => {
           const r = this.net.get(id);
           if (!r || r.done || total <= 0) return;
@@ -3343,6 +3552,7 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
           r.rampFrames = 0;
           r.bytesSoFar = r.bytesTotal;
           r.awaitingFinish = true;
+          r.readyAt = Date.now();
         }, (e: unknown) => {
           const r = this.net.get(id);
           if (!r || r.done) return;
@@ -3385,13 +3595,6 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
     req.bytesTotal = bytes.length;
     req.done = true;
     this.log(`net: done #${id} (${url}) ${bytes.length} bytes`);
-  }
-
-  private completeNetRequest(id: number, url: string): void {
-    const req = this.net.get(id);
-    if (!req || req.done) return;
-    req.done = true;
-    this.log(`net: done #${id} (${url})`);
   }
 
   private castNameFromUrl(url: string): string | null {
@@ -3576,7 +3779,6 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
   }
 
   private indexCast(castNum: number): void {
-    const cast = this.casts[castNum - 1];
     this.indexedSlots.push(castNum);
     try {
       const h = this.globalHandlers.get('getresourcemanager');
@@ -3617,9 +3819,29 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
     }
   }
 
+  private seenActivity = 0;
+
   private completeNetRequests(): void {
+    const activity = this.bundleLoader?.activity ?? 0;
+    const arriving = activity !== this.seenActivity;
+    this.seenActivity = activity;
+    let earlierMissing = false;
+    let finished = 0;
     for (const req of this.net.values()) {
       if (req.done) continue;
+      if (req.inOrder) {
+        if (!req.awaitingFinish) {
+          earlierMissing = true;
+          // The movie starts a download over after ten seconds without a change.
+          // This one may just be queued behind the others in the browser.
+          if (arriving && req.bytesTotal === 100) req.bytesSoFar = req.bytesSoFar === 1 ? 2 : 1;
+        } else if (finished < CASTS_PER_FRAME && (!earlierMissing || Date.now() - req.readyAt! > CAST_ORDER_WAIT_MS)) {
+          finished++;
+          req.done = true;
+          this.log(`net: done # (${req.url})`);
+        }
+        continue;
+      }
       if (req.rampFrames !== undefined) {
         if (req.rampFrames > 0 && req.bytesTotal === 100) {
           req.rampFrames--;
@@ -4119,6 +4341,46 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
     return '';
   }
 
+  /**
+   * The palette member a bitmap was authored with. The export keeps its colours
+   * but not the member's name, so it is the one in the same cast with exactly
+   * those colours; with none, the bitmap uses a system palette.
+   */
+  private ownPaletteRef(member: Member): LVal {
+    const own = member.palette;
+    if (own && own.length > 1) {
+      for (const other of this.casts[member.castLibNumber - 1]?.members.values() ?? []) {
+        const table = other.kind === 'palette' ? other.palette : undefined;
+        if (!table || table.length !== own.length) continue;
+        if (own.every((c, i) => c[0] === table[i][0] && c[1] === table[i][1] && c[2] === table[i][2])) {
+          return (member.paletteRef = new LMemberRefClass(other.number, other.name, other.kind, other.castLibNumber, this));
+        }
+      }
+    }
+    return new LSymbol('systemMac');
+  }
+
+  /** What `cursor()` last asked for; it shows wherever no sprite has its own. */
+  movieCursor: LVal = 0;
+
+  /** The cursor to show while the mouse is over `channel` (0: over no sprite). */
+  cursorOver(channel: number): LVal {
+    const ch = channel > 0 ? this.channels[channel] : undefined;
+    const own = ch?.cursor ?? 0;
+    // Window_Instance_Class gives every element without a cursor of its own the
+    // plain arrow (-1), typing fields included.
+    if ((own === 0 || own === -1) && ch?.member?.kind === 'text' && ch.member.textProps?.get('editable')) return 1;
+    return own === 0 ? this.movieCursor : own;
+  }
+
+  /** The art of a cast member used as a mouse cursor, once its cast is in. */
+  cursorMember(v: LVal): CursorMember | null {
+    const member = this.resolveMember(v);
+    if (member?.kind !== 'bitmap') return null;
+    const image = this.memberImage(member);
+    return { image, regX: member.regX ?? 0, regY: member.regY ?? 0 };
+  }
+
   private memberImage(member: Member): LImage {
     if (!member.image) {
       if (member.kind === 'text' && this.textRasterizer) {
@@ -4267,6 +4529,8 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
         return member.alignment ?? new LSymbol('left');
       case 'wordwrap':
         return member.wordWrap ?? 1;
+      // `lineHeight` is the field member's name for the same setting.
+      case 'lineheight':
       case 'fixedlinespace':
         return member.fixedLineSpace ?? 0;
       case 'fontstyle':
@@ -4280,7 +4544,7 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
         }
         return 0;
       case 'paletteref':
-        return member.paletteRef ?? 0;
+        return member.paletteRef ?? (member.kind === 'bitmap' ? this.ownPaletteRef(member) : 0);
       // Cast member properties (drmx2004:4788-4791 lists selStart/selEnd among
       // a field's properties); a member nobody has typed in reads 0, Director's
       // documented default.
@@ -4363,10 +4627,10 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
       rebuildChannels();
       return;
     }
-    if (p === 'wordwrap' || p === 'fixedlinespace') {
+    if (p === 'wordwrap' || p === 'fixedlinespace' || p === 'lineheight') {
 
       member.wordWrap = p === 'wordwrap' ? value : member.wordWrap;
-      member.fixedLineSpace = p === 'fixedlinespace' ? value : member.fixedLineSpace;
+      member.fixedLineSpace = p === 'wordwrap' ? member.fixedLineSpace : value;
       invalidateTextImage();
       return;
     }
@@ -4386,7 +4650,6 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
           } else {
             member.paletteTarget = target.palette;
           }
-          this.currentPalette = target.palette;
           if (member.paletteTarget && member.image) {
             if (member.image.indices) member.image.remapPaletteByIndices(member.image.indices, member.paletteTarget);
             else member.image.remapPalette(member.paletteTarget);
@@ -4406,7 +4669,6 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
             member.paletteTarget = target.palette;
           }
           member.paletteRef = value;
-          this.currentPalette = target.palette;
           if (member.paletteTarget && member.image) {
             if (member.image.indices) member.image.remapPaletteByIndices(member.image.indices, member.paletteTarget);
             else member.image.remapPalette(member.paletteTarget);
@@ -4550,6 +4812,8 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
         return ch.member ? this.memberGlobalNum(ch.member.castLibNumber, ch.member.number) : 0;
       case 'castlibnum':
         return ch.member?.castLibNumber ?? 0;
+      case 'cursor':
+        return ch.cursor;
       case 'loch':
         return ch.locH;
       case 'locv':
@@ -4670,9 +4934,25 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
         if (ch.castNum === n && ch.member === (member ?? undefined)) return;
         ch.castNum = n;
         ch.member = member ?? undefined;
-        // castNum deliberately keeps geometry (furniture sets rotation/skew
-        // before castNum) — the #member path above is where a recycled sprite
-        // re-adopts the member's natural size.
+        // castNum deliberately keeps the TRANSFORM (furniture sets rotation/skew
+        // before castNum), but the member assignment re-derives the sprite's
+        // display size exactly like the #member path above — Director has no
+        // second meaning for the numeric alias. Leaving width/height alone here
+        // kept the Sprite Manager pool's release rect (`releaseSprite` ends with
+        // `tsprite.rect = rect(0, 0, 1, 1)`) on every recycled channel: Human
+        // Class EX wires its avatar through `pMatteSpr.castNum = pMember.number`
+        // and never sizes the matte afterwards (it is ink 8, blend 0 and carries
+        // the `#mouseDown` proc — the avatar's invisible click target), so the
+        // matte came back 1x1 on a reused channel and the whole avatar stopped
+        // taking clicks until its action changed (the render resize branch is the
+        // only place that sets pMatteSpr.width). Clearing the override fixes the
+        // click target and every other castNum-swapped sprite the pool recycles;
+        // code that wants a stretch still sets width/height *after* the castNum
+        // (Furniture_Holo, the Visualizer/Window element builders, Object Mover).
+        if (member?.kind === 'bitmap') {
+          ch.width = undefined;
+          ch.height = undefined;
+        }
         this.notifyChannel(ch);
         return;
       }
@@ -4842,8 +5122,8 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
         changed = false;
         break;
       case 'cursor':
-        changed = false;
-        break;
+        ch.cursor = value ?? 0;
+        return;
       case 'editable':
         changed = false;
         break;
@@ -5068,15 +5348,16 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
     // Simple film loops render their current frame; the frame data is
     // live-copied onto the loop member, so bitmap handling applies verbatim.
     if (member && (member.kind === 'bitmap' || member.kind === 'filmloop')) {
-      const painted = !!member.image && member.imagePainted && ch.ink !== 9;
+      const painted = !!member.image && member.imagePainted;
+      const mask = ch.ink === 9 ? this.ink9MaskFor(member) : null;
+      const masked = mask ? { maskBytes: mask.raw, maskRegX: mask.regX, maskRegY: mask.regY } : {};
       if (member.raw && !painted) {
-        const mask = ch.ink === 9 ? this.ink9MaskFor(member) : null;
         this.adapter.setChannel(ch.number, {
           kind: 'bitmap',
           bytes: member.raw,
           regX: member.regX,
           regY: member.regY,
-          ...(mask ? { maskBytes: mask.raw, maskRegX: mask.regX, maskRegY: mask.regY } : {}),
+          ...masked,
           ...(member.paletteTarget ? { remapPalette: member.paletteTarget } : {}),
         });
       } else if (member.image) {
@@ -5085,6 +5366,7 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
           image: member.image,
           regX: member.regX,
           regY: member.regY,
+          ...masked,
         });
       } else {
         this.adapter.setChannel(ch.number, null);
@@ -5107,6 +5389,7 @@ export class DirectorEngine implements InterpreterHost, BuiltinBackend, MemberHo
         fontSize: Math.max(1, Math.round(asNum(m.fontSize ?? 0) || 12)),
         color: cssColorFor(m.color),
         bgColor: cssColorFor(textPropOf(m, 'bgcolor')),
+        border: Math.max(0, Math.round(asNum(textPropOf(m, 'border') ?? 0))),
         alignment: alignmentName(m.alignment),
         wordWrap: asNum(m.wordWrap ?? 0) === 1,
         // boxType present (any value incl. #limit/#fixed/#adjust) = a FIXED

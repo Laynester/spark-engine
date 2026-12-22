@@ -1,7 +1,9 @@
 import type { Expr, Handler, Stmt } from './ast.js';
+import { LSymbol } from './values.js';
 
 const MAX_DEPTH = 120;
 const MAX_SIZE = 30000;
+const MAX_SIZE_EXTENDED = 120000;
 const MAX_LOOP = 2000000;
 
 function j(v: string): string {
@@ -21,6 +23,58 @@ function staticIsFloat(e: Expr): boolean {
     default:
       return false;
   }
+}
+
+/** `the X of <expr>` whose subject can be compiled in place and handed to
+ *  Engine.theOf. null = no such subject (`the X`, or a form getThe parses
+ *  itself: count / number / chunk and segment names without an argument). */
+function theSubject(e: Extract<Expr, { kind: 'the' }>): Expr | null {
+  const h = e.head.toLowerCase();
+  if (e.chain.length === 0 || h === 'count' || h === 'number' || h === 'chunk') return null;
+  return e.chain[0].arg ?? null;
+}
+
+/** Every name an AST node could read or write (over-collecting is harmless). */
+function collectNames(node: unknown, out: Set<string>): void {
+  if (node === null || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (const n of node) collectNames(n, out);
+    return;
+  }
+  const name = (node as { name?: unknown }).name;
+  if (typeof name === 'string') out.add(name.toLowerCase());
+  for (const v of Object.values(node)) collectNames(v, out);
+}
+
+/** Operators whose result does not depend on float tracking. */
+function directOp(op: string, l: string, r: string): string | null {
+  const cmp = (o: string): string =>
+    `(typeof ${l} === 'number' && typeof ${r} === 'number' ? (${l} ${o} ${r} ? 1 : 0) : (I.compareLingo(${l}, ${r}) ${o} 0 ? 1 : 0))`;
+  switch (op) {
+    case '=':
+    case 'is': return `(lingoEquals(${l}, ${r}) ? 1 : 0)`;
+    case '<>': return `(lingoEquals(${l}, ${r}) ? 0 : 1)`;
+    case '<':
+    case '>':
+    case '<=':
+    case '>=': return cmp(op);
+    case 'and': return `(isTruthy(${l}) && isTruthy(${r}) ? 1 : 0)`;
+    case 'or': return `(isTruthy(${l}) || isTruthy(${r}) ? 1 : 0)`;
+    case '&':
+    case '&&':
+    case 'contains':
+    case 'starts': return `I.binaryOpF(${j(op)}, ${l}, ${r}, 0, 0)`;
+    default: return null;
+  }
+}
+
+function arithOp(op: string, l: string, r: string, fl: string, fr: string): string {
+  const generic = `I.binaryOpF(${j(op)}, ${l}, ${r}, ${fl}, ${fr})`;
+  if (op !== '+' && op !== '-' && op !== '*') return generic;
+  // Float tracking can only change an INTEGER result (a fractional one is
+  // recognised as float by value), so a fractional operand pair whose result is
+  // fractional too needs no bookkeeping; integers still take the full path.
+  return `I.arith${op === '+' ? 'Add' : op === '-' ? 'Sub' : 'Mul'}(${l}, ${r}, ${fl} || ${fr})`;
 }
 
 const IDENT_KEYWORDS = new Set([
@@ -43,7 +97,10 @@ export interface CompiledBody {
  *    env, I, args, N, Ret, Exit, ExitR, NextR,
  *    LList, LPropList, PropPairs, LSym, LEMPTY, VOID, asNum, isTruthy,
  *    lingoEquals, lingoNegate
- *  It declares V (value slots) + B (slot-set flags) for handler locals.
+ *  Each handler local is a plain JS variable: v<n> (value) + s<n> (flags,
+ *  bit 0 = assigned, bit 1 = float). They used to live in a per-call Array +
+ *  Uint8Array, and allocating those two was a large share of the cost of a
+ *  Lingo call (a v31 boot makes ~1.46M of them).
  *
  *  Semantics deliberately mirror the interpreter statement-for-statement:
  *    - floatEpoch ticks before each statement — including, per iteration,
@@ -57,9 +114,13 @@ export interface CompiledBody {
  *    - calls evaluate their arguments inline and dispatch via
  *      I.invokeIdentCallee / I.invokePropCallee, so no interpreter env reads
  *      occur outside the fallthrough paths above.
- *    - Handlers containing put/delete/globalDecl/the/chunk/chunkCount or
- *      non-embeddable targets compile to null — never partially compiled. */
-export function compileHandlerBody(handler: Handler, propsLower: ReadonlySet<string>, options?: { scalarTheReads?: boolean }): CompiledBody | null {
+ *    - Without `extended`, handlers containing put/delete/the or chunk writes
+ *      compile to null. With it (production) they compile too; the rare forms
+ *      with no direct translation run as ONE interpreted statement, with the
+ *      locals it mentions copied into env before and back after (syncIn /
+ *      fallback).
+ *    - globalDecl and non-embeddable targets always compile to null. */
+export function compileHandlerBody(handler: Handler, propsLower: ReadonlySet<string>, options?: { scalarTheReads?: boolean; extended?: boolean }): CompiledBody | null {
   const c = new Gen(handler, propsLower, options);
   try {
     return c.run();
@@ -74,19 +135,20 @@ class Gen {
   private nodeIdx = new Map<object, number>();
   private slots = new Map<string, number>();
   private slotList: string[] = [];
-  private params: string[] = [];
-  private meParam = false;
+  private params: { slot: number; arg: number }[] = [];
+  /** Slots assigned on every path before any read: the parameters. */
+  private definite = new Set<number>();
+  private get ext(): boolean { return this.options?.extended === true; }
   private tempCount = 0;
   private stmtDepth = 0;
   private loopNext: string[] = [];
 
-  constructor(private handler: Handler, private propsLower: ReadonlySet<string>, private options?: { scalarTheReads?: boolean }) {}
+  constructor(private handler: Handler, private propsLower: ReadonlySet<string>, private options?: { scalarTheReads?: boolean; extended?: boolean }) {}
 
   run(): CompiledBody | null {
     const h = this.handler;
     let offset = 0;
     if (h.params.length > 0 && h.params[0].toLowerCase() === 'me') {
-      this.meParam = true;
       offset = 1;
     }
     for (let i = offset; i < h.params.length; i++) {
@@ -95,22 +157,26 @@ class Gen {
         this.slots.set(lower, this.slotList.length);
         this.slotList.push(lower);
       }
-      if (!this.propsLower.has(lower)) this.params.push(h.params[i]);
+      // `arg` is the position in the CALL, not in this list: a param that
+      // collides with a script prop gets no slot, and must not shift the rest.
+      if (!this.propsLower.has(lower)) this.params.push({ slot: this.slots.get(lower)!, arg: i - offset });
     }
     if (!this.scan(h.body)) return null;
+    for (const p of this.params) this.definite.add(p.slot);
     if (!this.withIn(h.body)) return null;
     const slots = this.slotList.length;
     let preamble = '';
-    if (slots > 0) preamble = `var V = new Array(${slots}); var S = new Uint8Array(${slots});`;
+    const vars: string[] = [];
+    for (let i = 0; i < slots; i++) vars.push(`v${i}`, `s${i} = 0`);
+    if (vars.length > 0) preamble = `var ${vars.join(', ')};`;
     if (this.tempCount > 0) preamble += `var ${this.temps};`;
     let init = '';
     for (let i = 0; i < this.params.length; i++) {
-      const name = this.params[i].toLowerCase();
-      const slot = this.slots.get(name)!;
-      init += `var a${i} = args[${i}] === undefined ? VOID : args[${i}]; V[${slot}] = a${i}; S[${slot}] = (S[${slot}] & 2) | 1;`;
+      const { slot, arg } = this.params[i];
+      init += `v${slot} = args[${arg}]; if (v${slot} === undefined) v${slot} = VOID; s${slot} = 1;`;
     }
     const src = preamble + init + this.out.join('');
-    if (src.length > MAX_SIZE) return null;
+    if (src.length > (this.ext ? MAX_SIZE_EXTENDED : MAX_SIZE)) return null;
     return { src, nodes: this.nodes };
   }
 
@@ -131,24 +197,38 @@ class Gen {
           if (s.target.kind === 'ident') {
             if (s.target.name.toLowerCase() !== 'me') this.noteSlot(s.target.name);
           } else if (s.target.kind === 'chunk') {
-            return false;
+            if (!this.ext) return false;
+            this.noteRoot(s.target);
+            break;
           } else if (s.target.kind === 'prop') {
             // execAssign special-cases chunk-obj prop targets (member chunk
             // styles) before generic setPropValue — keep those interpreted.
-            if (s.target.obj.kind === 'chunk') return false;
+            if (s.target.obj.kind === 'chunk') {
+              if (!this.ext) return false;
+              break;
+            }
             if (!this.scanExpr(s.target.obj)) return false;
           } else if (s.target.kind === 'index') {
             if (!this.scanExpr(s.target.obj)) return false;
             if (!this.scanExpr(s.target.index)) return false;
           } else if (s.target.kind === 'the') {
-            return false;
+            if (!this.ext) return false;
           } else {
             return false;
           }
           if (!this.scanExpr(s.value)) return false;
           break;
         case 'put':
+          if (!this.ext) return false;
+          if (s.into) this.noteRoot(s.into);
+          if (!s.into || s.into.kind === 'ident') {
+            if (!this.scanExpr(s.value)) return false;
+          }
+          break;
         case 'delete':
+          if (!this.ext) return false;
+          this.noteRoot(s.target);
+          break;
         case 'globalDecl':
           return false;
         case 'if':
@@ -231,11 +311,58 @@ class Gen {
       case 'chunkCount':
         return this.scanExpr(e.obj);
       case 'the':
+        if (this.ext) {
+          const subject = theSubject(e);
+          return subject === null || this.scanExpr(subject);
+        }
         return this.options?.scalarTheReads === true && this.propsLower.size === 0 &&
           e.chain.length === 0;
       default:
         return false;
     }
+  }
+
+  /** The local a (possibly chunked) write target ultimately assigns. */
+  private rootLocal(t: Expr): string | null {
+    let cur = t;
+    while (cur.kind === 'chunk') cur = cur.obj;
+    return cur.kind === 'ident' && cur.name.toLowerCase() !== 'me' ? cur.name : null;
+  }
+
+  private noteRoot(t: Expr): void {
+    const root = this.rootLocal(t);
+    if (root !== null) this.noteSlot(root);
+  }
+
+  /** Copy every handler local an interpreted node mentions into env, so the
+   *  interpreter sees the values the compiled body holds in JS variables. */
+  private syncIn(node: unknown): string {
+    const names = new Set<string>();
+    collectNames(node, names);
+    let src = '';
+    for (const n of names) {
+      const slot = this.slots.get(n);
+      if (slot !== undefined) src += `(s${slot} & 1) && I.syncLocal(env, ${j(n)}, v${slot}, (s${slot} & 2) !== 0), `;
+    }
+    return src;
+  }
+
+  /** Run one statement through the interpreter (chunk writes, delete, …). */
+  private fallback(s: Stmt, written: Expr | null): boolean {
+    this.emit(`(${this.syncIn(s)}I.execFallback(${this.node(s)}, ${this.node(this.localSet)}, env));`);
+    const root = written ? this.rootLocal(written) : null;
+    const slot = root === null ? undefined : this.slots.get(root.toLowerCase());
+    if (slot !== undefined) {
+      const t = this.temp();
+      this.emit(`${t} = env.getLower(${j(root!.toLowerCase())}); if (${t} !== undefined) { v${slot} = ${t}; s${slot} |= 1; }`);
+    }
+    return true;
+  }
+
+  private _localSet: Set<string> | null = null;
+  private get localSet(): Set<string> {
+    if (!this._localSet) this._localSet = new Set(this.slotList);
+    return this._localSet;
   }
 
   private get temps(): string {
@@ -276,10 +403,42 @@ class Gen {
     switch (s.kind) {
       case 'assign': {
         this.emit('I.floatEpoch++;');
+        if (s.target.kind === 'chunk') return this.fallback(s, s.target);
+        if (s.target.kind === 'prop' && s.target.obj.kind === 'chunk') return this.fallback(s, null);
+        if (s.target.kind === 'the') {
+          this.emit(`I.host.setThe(${j(s.target.head)}, ${this.node(s.target.chain)}, ${this.expr(s.value)});`);
+          return true;
+        }
         const v = this.temp();
         this.emit(`var ${v} = ${this.expr(s.value)};`);
         return this.assignTarget(s.target, v, s.value);
       }
+      case 'put': {
+        this.emit('I.floatEpoch++;');
+        if (!s.into) {
+          this.emit(`I.putLog(${this.expr(s.value)});`);
+          return true;
+        }
+        if (s.into.kind !== 'ident') return this.fallback(s, s.into);
+        const v = this.temp();
+        if (s.mode === 'after' || s.mode === 'before') {
+          const cur = this.temp();
+          this.emit(`${cur} = ${this.expr(s.into)}; ${v} = I.putCombine(${s.mode === 'after' ? 1 : 0}, ${cur}, ${this.expr(s.value)});`);
+        } else {
+          this.emit(`${v} = ${this.expr(s.value)};`);
+        }
+        const lower = s.into.name.toLowerCase();
+        const slot = this.slots.get(lower);
+        if (slot === undefined) {
+          this.emit(`I.assignVar(${j(lower)}, ${j(s.into.name)}, ${v}, env);`);
+        } else {
+          this.emit(`if (${this.isGlobal(lower)}) I.host.globalSet(${j(s.into.name)}, ${v}); else { v${slot} = ${v}; s${slot} |= 1; }`);
+        }
+        return true;
+      }
+      case 'delete':
+        this.emit('I.floatEpoch++;');
+        return this.fallback(s, s.target);
       case 'if': {
         this.emit('I.floatEpoch++;');
         const c = this.temp();
@@ -325,21 +484,21 @@ class Gen {
         this.emit('I.floatEpoch++;');
         this.emit(`var ${from} = Math.round(asNum(${this.expr(s.from)}));`);
         this.emit(`var ${to} = Math.round(asNum(${this.expr(s.to)}));`);
-        this.emit(`V[${slot}] = ${from}; S[${slot}] = (S[${slot}] & 2) | 1;`);
+        this.emit(`v${slot} = ${from}; s${slot} = (s${slot} & 2) | 1;`);
         this.emit(`var ${iterV} = 0;`);
         this.emit('while (true) {');
-        this.emit(`if (${s.down ? `asNum(V[${slot}] ?? 0) < ${to}` : `asNum(V[${slot}] ?? 0) > ${to}`}) break;`);
+        this.emit(`if (${s.down ? `asNum(v${slot} ?? 0) < ${to}` : `asNum(v${slot} ?? 0) > ${to}`}) break;`);
         this.emit(`if (++${iterV} > ${MAX_LOOP}) { I.host.warn("repeat loop guard hit"); break; }`);
         this.emit('try {');
-        this.loopNext.push(`V[${slot}] = asNum(V[${slot}] ?? 0) + ${step}; continue;`);
+        this.loopNext.push(`v${slot} = asNum(v${slot} ?? 0) + ${step}; continue;`);
         if (this.withIn(s.body) === false) return false;
         this.loopNext.pop();
         this.emit('} catch (e) {');
         this.emit('if (e instanceof ExitR) break;');
-        this.emit(`if (e instanceof NextR) { V[${slot}] = asNum(V[${slot}] ?? 0) + ${step}; continue; }`);
+        this.emit(`if (e instanceof NextR) { v${slot} = asNum(v${slot} ?? 0) + ${step}; continue; }`);
         this.emit('throw e;');
         this.emit('}');
-        this.emit(`V[${slot}] = asNum(V[${slot}] ?? 0) + ${step};`);
+        this.emit(`v${slot} = asNum(v${slot} ?? 0) + ${step};`);
         this.emit('}');
         return true;
       }
@@ -357,7 +516,7 @@ class Gen {
         this.emit(`var ${iterT} = 0;`);
         this.emit(`for (var ${ixt} = 0; ${ixt} < ${itemsT}.length; ${ixt}++) {`);
         this.emit(`if (++${iterT} > ${MAX_LOOP}) break;`);
-        this.emit(`V[${slot}] = ${itemsT}[${ixt}]; S[${slot}] = (S[${slot}] & 2) | 1;`);
+        this.emit(`v${slot} = ${itemsT}[${ixt}]; s${slot} = (s${slot} & 2) | 1;`);
         this.emit('try {');
         this.loopNext.push('continue;');
         if (this.withIn(s.body) === false) return false;
@@ -439,11 +598,15 @@ class Gen {
     if (depth > MAX_DEPTH) return null;
     switch (e.kind) {
       case 'num':
-        return `I.markNum(${e.value}, ${e.float ? 1 : 0})`;
+        if (!Number.isInteger(e.value)) return `(${e.value})`;
+        // An integer literal only has to CLEAR a float mark; with no mark made
+        // in this statement (almost always) there is nothing to clear.
+        return e.float ? `I.markNum(${e.value}, 1)` : `(I.markEpoch === I.floatEpoch ? I.markNum(${e.value}, 0) : ${e.value})`;
       case 'str':
         return j(e.value);
       case 'symbol':
-        return `new LSym(${j(e.name)})`;
+        // Symbols are immutable: one shared instance per literal.
+        return this.node(this.symbolConst(e.name));
       case 'ident': {
         const lower = e.name.toLowerCase();
         switch (lower) {
@@ -461,9 +624,10 @@ class Gen {
         }
         const slot = this.slots.get(lower);
         if (slot !== undefined) {
-          return `((S[${slot}] & 1) ? V[${slot}] : I.evalIdentFull(${this.node(e)}, env))`;
+          if (this.definite.has(slot)) return `v${slot}`;
+          return `((s${slot} & 1) ? v${slot} : I.evalVar(${j(lower)}, ${j(e.name)}, env))`;
         }
-        return `I.evalIdentFull(${this.node(e)}, env)`;
+        return `I.evalVar(${j(lower)}, ${j(e.name)}, env)`;
       }
       case 'empty':
         return 'LEMPTY';
@@ -505,9 +669,11 @@ class Gen {
         const le = this.exprInner(e.left, depth + 1);
         const re = this.exprInner(e.right, depth + 1);
         if (le === null || re === null) return null;
+        const cheap = directOp(e.op, l, r);
+        if (cheap !== null) return `((${l} = ${le}, ${r} = ${re}, ${cheap}))`;
         const fl = this.operandFloat(e.left, l);
         const fr = this.operandFloat(e.right, r);
-        return `((${l} = ${le}, ${r} = ${re}, I.binaryOpF(${j(e.op)}, ${l}, ${r}, ${fl}, ${fr})))`;
+        return `((${l} = ${le}, ${r} = ${re}, ${arithOp(e.op, l, r, fl, fr)}))`;
       }
       case 'call': {
         const parts: string[] = [];
@@ -528,13 +694,13 @@ class Gen {
         const o = this.temp();
         const oe = this.exprInner(callee0.obj, depth + 1);
         if (oe === null) return null;
-        return `((${parts.length > 0 ? parts.join(', ') + ', ' : ''}${o} = ${oe}, ${arr} = ${inner}, I.invokePropCallee(${o}, ${j(callee0.name)}, ${arr})))`;
+        return `((${parts.length > 0 ? parts.join(', ') + ', ' : ''}${o} = ${oe}, ${arr} = ${inner}, I.invokePropCallee(${o}, ${j(callee0.name)}, ${arr}, ${j(callee0.name.toLowerCase())})))`;
       }
       case 'prop': {
         const o = this.temp();
         const oe = this.exprInner(e.obj, depth + 1);
         if (oe === null) return null;
-        return `((${o} = ${oe}, I.getPropValue(${o}, ${j(e.name)})))`;
+        return `((${o} = ${oe}, I.getPropValue(${o}, ${j(e.name)}, ${j(e.name.toLowerCase())})))`;
       }
       case 'index': {
         const o = this.temp();
@@ -571,6 +737,16 @@ class Gen {
         return `((${o} = ${oe}, I.chunkCount(${o}, ${j(e.chunk)})))`;
       }
       case 'the':
+        if (this.ext) {
+          if (e.chain.length === 0) return `I.host.getThe(${j(e.head)}, ${this.node(e.chain)})`;
+          const subject = theSubject(e);
+          if (subject !== null) {
+            const sub = this.exprInner(subject, depth + 1);
+            if (sub === null) return null;
+            return `I.host.theOf(${j(e.head)}, ${j(e.head.toLowerCase())}, ${sub})`;
+          }
+          return `(${this.syncIn(e.chain)}I.curEnv = env, I.host.getThe(${j(e.head)}, ${this.node(e.chain)}))`;
+        }
         return `I.evalExpr(${this.node(e)}, env)`;
       default:
         return null;
@@ -588,14 +764,14 @@ class Gen {
         if (IDENT_KEYWORDS.has(lower)) return '0';
         const slot = this.slots.get(lower);
         if (slot !== undefined) {
-          return `(((S[${slot}] & 1) ? ((S[${slot}] & 2) !== 0 || I.isFloatValue(V[${slot}])) : (I.isFloatValue(I.evalIdentFull(${this.node(e)}, env)) || I.floatNameIs(${j(lower)}))))`;
+          return `((s${slot} & 1) ? ((s${slot} & 2) !== 0 || I.isFloatValue(v${slot})) : I.identIsFloat(${temp}, ${j(lower)}, ${j(e.name)}, env))`;
         }
-        return `(I.isFloatValue(I.evalIdentFull(${this.node(e)}, env)) || I.floatNameIs(${j(lower)}))`;
+        return `I.identIsFloat(${temp}, ${j(lower)}, ${j(e.name)}, env)`;
       }
       case 'prop':
         return `(I.isFloatValue(${temp}) || I.floatNameIs(${j(e.name.toLowerCase())}))`;
       case 'num':
-        return `I.isFloatValue(${e.value})`;
+        return Number.isInteger(e.value) ? `I.isFloatValue(${e.value})` : 'true';
       case 'str':
       case 'symbol':
       case 'empty':
@@ -623,17 +799,17 @@ class Gen {
       }
       const slot = this.slots.get(lower);
       if (slot !== undefined) {
-        this.emit(`if (env.globals.has(${j(lower)})) { I.host.globalSet(${j(t.name)}, ${v} === undefined ? VOID : ${v}); I.noteFloatAssign3(${j(lower)}, ${fBit}); } else {`);
-        this.emit(`${v} = ${v} === undefined ? VOID : ${v}; V[${slot}] = ${v}; S[${slot}] = 1 | (${fBit} << 1); }`);
+        this.emit(`if (${this.isGlobal(lower)}) { I.host.globalSet(${j(t.name)}, ${v} === undefined ? VOID : ${v}); I.noteFloatAssign3(${j(lower)}, ${fBit}); } else {`);
+        this.emit(`${v} = ${v} === undefined ? VOID : ${v}; v${slot} = ${v}; s${slot} = 1 | (${fBit} << 1); }`);
         return true;
       }
-      this.emit(`I.execAssignNode(${this.node(t)}, ${v} === undefined ? VOID : ${v}, env); I.noteFloatAssign3(${j(lower)}, ${fBit});`);
+      this.emit(`I.assignVar(${j(lower)}, ${j(t.name)}, ${v} === undefined ? VOID : ${v}, env); I.noteFloatAssign3(${j(lower)}, ${fBit});`);
       return true;
     }
     if (t.kind === 'prop') {
       const o = this.temp();
       const oe = this.expr(t.obj);
-      this.emit(`((${o} = ${oe}, I.setPropValue(${o}, ${j(t.name)}, ${v} === undefined ? VOID : ${v}), I.notePropFloat3(${o}, ${j(t.name)}, ${v}, ${fBit}), I.noteFloatAssign3(${j(t.name.toLowerCase())}, ${fBit})));`);
+      this.emit(`((${o} = ${oe}, I.setPropValue(${o}, ${j(t.name)}, ${v} === undefined ? VOID : ${v}, ${j(t.name.toLowerCase())}), I.notePropFloat3(${o}, ${j(t.name.toLowerCase())}, ${v}, ${fBit}), I.noteFloatAssign3(${j(t.name.toLowerCase())}, ${fBit})));`);
       return true;
     }
     if (t.kind === 'index') {
@@ -645,6 +821,17 @@ class Gen {
       return true;
     }
     return false;
+  }
+
+  private isGlobal(lower: string): string {
+    return `env.globals.size > 0 && env.globals.has(${j(lower)})`;
+  }
+
+  private symbols = new Map<string, LSymbol>();
+  private symbolConst(name: string): LSymbol {
+    let sym = this.symbols.get(name);
+    if (!sym) this.symbols.set(name, sym = new LSymbol(name));
+    return sym;
   }
 
   private emit(s: string): void {

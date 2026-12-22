@@ -18,7 +18,7 @@ test('string(colour) is rgb(r, g, b), and paletteIndex(n) for indexed colours', 
   // `paletteIndex(n)` resolves through the movie palette at construction, so it
   // reports its RGB; a colour that still carries an index (an image pixel from a
   // palette member) prints as paletteIndex(n) like Director's `put palColorObj`.
-  assert.equal(e.interp.evalExpressionString('string(paletteIndex(20))'), 'rgb(128, 128, 128)');
+  assert.equal(e.interp.evalExpressionString('string(paletteIndex(20))'), 'rgb(255, 102, 255)');
 });
 
 /** `rgb(string)` reads the leading hex digits; a bad string is still black. */

@@ -43,10 +43,20 @@ export class LList {
   constructor(public items: LVal[] = []) {}
 }
 
+/** Up to this many keys, looking at each is cheaper than building an index. */
+const SHORT_LIST = 16;
+
 export class PropPairs implements Map<string, LVal> {
   private ks: string[] = [];
   private vs: LVal[] = [];
+  /** Where each key was when it was indexed. Removing an entry moves the ones
+   *  behind it down, so a key now sits at most `shifts` places before that. */
   private index: Map<string, number> | null = null;
+  private shifts = 0;
+  /** Some key is stored twice (`append` allows it) while the index was in use. */
+  private twins = false;
+  /** Lookups answered by scanning since the index was last dropped. */
+  private scans = 0;
   /**
    * lowercased key -> the first stored key with that fold, plus how many stored
    * keys share it. This is the O(1) accelerator for [`resolvePropKey`], and every
@@ -109,6 +119,11 @@ export class PropPairs implements Map<string, LVal> {
    * counted, so no unaccounted key can be holding that fold.
    */
   lowerKey(key: string): string | undefined {
+    if (!this.lower && this.ks.length <= SHORT_LIST) {
+      const ks = this.ks;
+      for (let i = 0; i < ks.length; i++) if (equalsFolded(ks[i], key)) return ks[i];
+      return undefined;
+    }
     return this.ensureLower().get(key.toLowerCase())?.key;
   }
 
@@ -134,18 +149,24 @@ export class PropPairs implements Map<string, LVal> {
       if (!idx.has(k)) idx.set(k, i);
     }
     this.index = idx;
+    this.shifts = 0;
+    this.twins = idx.size !== ks.length;
   }
 
   private firstIndex(key: string): number {
     const ks = this.ks;
     const n = ks.length;
-    if (n < 12) {
-      for (let i = 0; i < n; i++) if (ks[i] === key) return i;
-      return -1;
-    }
+    // Building the index costs far more than one scan, and a list the movie keeps
+    // deleting from would rebuild it for nearly every lookup, so a mid-sized
+    // list has to be asked a few times before it is worth having.
+    if (n < 12 || (!this.index && n < 512 && ++this.scans < 8)) return ks.indexOf(key);
+    this.scans = 0;
     this.ensureIndex();
-    const i = this.index!.get(key);
-    return i === undefined ? -1 : i;
+    const last = this.index!.get(key);
+    if (last === undefined) return -1;
+    let i = Math.max(0, last - this.shifts);
+    while (i <= last && ks[i] !== key) i++;
+    return i <= last ? i : -1;
   }
 
   clear(): void {
@@ -155,12 +176,25 @@ export class PropPairs implements Map<string, LVal> {
     this.lower = null;
   }
 
+  /** Entry `i` is about to go. The index stays usable for a while: rebuilding it
+   *  for every removal cost the member table (13,000 names) a full pass each time
+   *  an avatar left. */
+  private unindex(i: number, key: string): void {
+    if (!this.index) return;
+    if (this.twins) {
+      this.index = null;
+      return;
+    }
+    this.index.delete(key);
+    if (i !== this.ks.length - 1 && ++this.shifts > 64) this.index = null;
+  }
+
   delete(key: string): boolean {
     const i = this.firstIndex(key);
     if (i < 0) return false;
+    this.unindex(i, key);
     this.ks.splice(i, 1);
     this.vs.splice(i, 1);
-    this.index = null;
     this.removeLower(key);
     return true;
   }
@@ -195,7 +229,10 @@ export class PropPairs implements Map<string, LVal> {
   append(key: string, value: LVal): void {
     this.ks.push(key);
     this.vs.push(value);
-    if (this.index && !this.index.has(key)) this.index.set(key, this.vs.length - 1);
+    if (this.index) {
+      if (this.index.has(key)) this.twins = true;
+      else this.index.set(key, this.vs.length - 1);
+    }
     this.addLower(key);
   }
 
@@ -219,19 +256,27 @@ export class PropPairs implements Map<string, LVal> {
     const i = n - 1;
     if (i >= 0 && i < this.vs.length) {
       const key = this.ks[i];
+      this.unindex(i, key);
       this.ks.splice(i, 1);
       this.vs.splice(i, 1);
-      this.index = null;
       this.removeLower(key);
     }
   }
 
-  *keys(): IterableIterator<string> {
-    for (const k of this.ks) yield k;
+  keys(): ArrayIterator<string> {
+    return this.ks.values();
   }
 
-  *values(): IterableIterator<LVal> {
-    for (const v of this.vs) yield v;
+  values(): ArrayIterator<LVal> {
+    return this.vs.values();
+  }
+
+  /** Could a key of this length be stored? A cheap no for the misses. */
+  hasKeyLength(n: number): boolean {
+    if (this.ks.length > SHORT_LIST) return true;
+    const ks = this.ks;
+    for (let i = 0; i < ks.length; i++) if (ks[i].length === n) return true;
+    return false;
   }
 
   *entries(): IterableIterator<[string, LVal]> {
@@ -276,6 +321,11 @@ export class LPropList {
 export class LObject {
   script: Script | null;
   lenient = false;
+  /** Lower-cased names of the props whose stored value is a Lingo float. */
+  floatProps: Set<string> | null = null;
+  /** A runtime-provided object (`xtra:` / `sound:` / `timeout:`), whose methods
+   *  the interpreter routes to the host rather than to script handlers. */
+  readonly isHost: boolean;
   constructor(
     public scriptName: string,
     script: Script | null,
@@ -284,6 +334,7 @@ export class LObject {
     public id = '',
   ) {
     this.script = script;
+    this.isHost = /^(?:xtra|sound|timeout):/.test(scriptName);
   }
 }
 
@@ -358,6 +409,21 @@ export function inverseQuadTransform(quad: readonly number[]): number[] | null {
   ];
 }
 
+const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
+/** The RGBA bytes as whole pixels, or null when the buffer cannot be viewed so. */
+function pixels32(data: Uint8Array): Uint32Array | null {
+  if (!LITTLE_ENDIAN || (data.byteOffset & 3) !== 0) return null;
+  return new Uint32Array(data.buffer, data.byteOffset, data.byteLength >> 2);
+}
+
+/** Scratch for copyPixels: the source column of each destination column. */
+let columns = new Int32Array(0);
+
+function packRgba(r: number, g: number, b: number): number {
+  return (0xff000000 | ((b & 0xff) << 16) | ((g & 0xff) << 8) | (r & 0xff)) >>> 0;
+}
+
 export class LImage {
   data: Uint8Array | null = null;
   dirty = false;
@@ -383,9 +449,74 @@ export class LImage {
    */
   indicesStale = false;
   paletteRef: LVal = VOID;
+  /** Built by `image(w, h, depth, paletteRef)`: a surface of palette slots, not true colours. */
+  takesSlots = false;
   useAlpha = false;
+  /**
+   * Pixels where translucent art was pasted onto the pure white background of
+   * this canvas: the mixed colour that was stored, and the art's own opacity.
+   * An entry counts only while the pixel still holds that colour, so any later
+   * paint retires it. See restoreGlass.
+   */
+  private glass: { rgb: Uint32Array; alpha: Uint8Array } | null = null;
 
   constructor(public width = 0, public height = 0) {}
+
+  /** Opacity recorded for pixel `i` of a surface holding `d`, or 0 when it has none. */
+  private glassAt(i: number, d: ArrayLike<number>): number {
+    const g = this.glass;
+    if (!g || i >= g.alpha.length || g.alpha[i] === 0) return 0;
+    const o = i * 4;
+    return d[o + 3] === 255 && g.rgb[i] === ((d[o] << 16) | (d[o + 1] << 8) | d[o + 2]) ? g.alpha[i] : 0;
+  }
+
+  private setGlass(i: number, alpha: number, d: Uint8Array): void {
+    const size = Math.max(0, Math.round(this.width)) * Math.max(0, Math.round(this.height));
+    if (!this.glass || this.glass.alpha.length !== size) {
+      this.glass = { rgb: new Uint32Array(size), alpha: new Uint8Array(size) };
+    }
+    const o = i * 4;
+    this.glass.rgb[i] = (d[o] << 16) | (d[o + 1] << 8) | d[o + 2];
+    this.glass.alpha[i] = alpha;
+  }
+
+  /** Carry the glass along with an unscaled Copy-ink blit (canvas -> member image). */
+  private copyGlass(src: LImage, dx: number, dy: number, sx0: number, sy0: number, w: number, h: number): void {
+    const s = src.ensure();
+    const d = this.ensure();
+    const sw = Math.round(src.width);
+    const sh = Math.round(src.height);
+    const dw = Math.round(this.width);
+    const dh = Math.round(this.height);
+    for (let y = Math.max(0, -dy, -sy0); y < h && dy + y < dh && sy0 + y < sh; y++) {
+      for (let x = Math.max(0, -dx, -sx0); x < w && dx + x < dw && sx0 + x < sw; x++) {
+        const alpha = src.glassAt((sy0 + y) * sw + sx0 + x, s);
+        if (alpha !== 0) this.setGlass((dy + y) * dw + dx + x, alpha, d);
+      }
+    }
+  }
+
+  /**
+   * Take the white background back out of translucent pixels in `pixels`, a copy
+   * of this surface whose white has just been keyed (ink 36). The avatar's car
+   * effects paste their window glass at `blend: 60` onto a white canvas
+   * (`fx19_3`..`fx22_3`); keying only exact white left every pane an opaque
+   * pale blue instead of showing the room behind it.
+   */
+  restoreGlass(pixels: Uint8ClampedArray): boolean {
+    const g = this.glass;
+    if (!g) return false;
+    let changed = false;
+    for (let i = 0; i < g.alpha.length; i++) {
+      const alpha = this.glassAt(i, pixels);
+      if (alpha === 0) continue;
+      const o = i * 4;
+      for (let c = 0; c < 3; c++) pixels[o + c] = Math.round((pixels[o + c] * 255 - 255 * (255 - alpha)) / alpha);
+      pixels[o + 3] = alpha;
+      changed = true;
+    }
+    return changed;
+  }
 
   ensure(): Uint8Array {
     const w = Math.max(0, Math.round(this.width));
@@ -470,6 +601,13 @@ export class LImage {
     this.dirty = true;
     const data = this.ensure();
     const w = Math.max(0, Math.round(this.width));
+    const px = pixels32(data);
+    if (px) {
+      const word = packRgba(color.red, color.green, color.blue);
+      if (rc.x1 === 0 && rc.x2 === w) px.fill(word, rc.y1 * w, rc.y2 * w);
+      else for (let y = rc.y1; y < rc.y2; y++) px.fill(word, y * w + rc.x1, y * w + rc.x2);
+      return;
+    }
     for (let y = rc.y1; y < rc.y2; y++) {
       let o = (y * w + rc.x1) * 4;
       for (let x = rc.x1; x < rc.x2; x++) {
@@ -491,27 +629,24 @@ export class LImage {
     this.fillRect(Math.max(rc.x1, rc.x2 - ls), rc.y1, rc.x2, rc.y2, color);
   }
 
+  /** An unfilled ellipse inscribed in the rect. The part off the surface is cut. */
   drawOval(l: number, t: number, r: number, b: number, color: LColor | null, lineSize = 1): void {
     const rc = this.clamp(l, t, r, b);
     if (!rc || !color) return;
-    const cx = (rc.x1 + rc.x2) / 2;
-    const cy = (rc.y1 + rc.y2) / 2;
-    const rx = Math.max(0.5, (rc.x2 - rc.x1) / 2);
-    const ry = Math.max(0.5, (rc.y2 - rc.y1) / 2);
+    const cx = (Math.round(l) + Math.round(r)) / 2;
+    const cy = (Math.round(t) + Math.round(b)) / 2;
+    const rx = Math.max(0.5, Math.abs(Math.round(r) - Math.round(l)) / 2);
+    const ry = Math.max(0.5, Math.abs(Math.round(b) - Math.round(t)) / 2);
     const ls = Math.max(1, Math.round(lineSize) || 1);
+    const inside = (x: number, y: number): boolean => ((x + 0.5 - cx) / rx) ** 2 + ((y + 0.5 - cy) / ry) ** 2 <= 1;
     this.dirty = true;
     const data = this.ensure();
     const w = Math.max(0, Math.round(this.width));
-    const h = Math.max(0, Math.round(this.height));
     for (let y = rc.y1; y < rc.y2; y++) {
-      const dy = (y + 0.5 - cy) / ry;
-      if (dy < -1 || dy > 1) continue;
-      const half = Math.sqrt(Math.max(0, 1 - dy * dy)) * rx;
-      const x1 = Math.max(rc.x1, Math.ceil(cx - half));
-      const x2 = Math.min(rc.x2 - 1, Math.floor(cx + half));
-      for (let x = x1; x <= x2; x++) {
-        const fromEdge = Math.min(x - x1, x2 - x);
-        if (fromEdge >= ls || x < 0 || x >= w || y < 0 || y >= h) continue;
+      for (let x = rc.x1; x < rc.x2; x++) {
+        if (!inside(x, y)) continue;
+        // Interior: the ellipse carries on for a full line width on every side.
+        if (inside(x - ls, y) && inside(x + ls, y) && inside(x, y - ls) && inside(x, y + ls)) continue;
         const o = (y * w + x) * 4;
         data[o] = color.red;
         data[o + 1] = color.green;
@@ -572,6 +707,7 @@ export class LImage {
     bgExplicit = false,
     orient?: { a: number; b: number; c: number; d: number; e: number; f: number },
     quad?: readonly number[] | null,
+    maskOffset?: LPoint,
   ): void {
     const s = src.ensure();
     const d = this.ensure();
@@ -596,6 +732,8 @@ export class LImage {
     if (fullSurface && !this.palette && src.palette) this.palette = src.palette;
 
     const maskData = mask ? mask.ensure() : null;
+    const maskDx = maskOffset ? Math.round(maskOffset.locH) : 0;
+    const maskDy = maskOffset ? Math.round(maskOffset.locV) : 0;
     const maskW = mask ? Math.max(0, Math.round(mask.width)) : 0;
     const maskH = mask ? Math.max(0, Math.round(mask.height)) : 0;
     // Coverage through an 8-bit mask. `Text Wrapper Class::createImgFromTxt`
@@ -688,6 +826,75 @@ export class LImage {
     // falls outside the unit square (the quad's bounding-box corners are NOT
     // part of a sheared quad).
     const quadInv = quad ? inverseQuadTransform(quad) : null;
+    // With these inks at full blend an OPAQUE source pixel is stored as is, so
+    // it needs neither applyInkPixel nor the 4-tuple that returns.
+    const storesOpaque =
+      blend >= 255 && ((ink === 0 && !fgExplicit && !bgExplicit) || (ink === 8 && !fgExplicit) || ink === 36);
+    const keyRgb = backgroundKeyRgb & 0x00ffffff;
+    // Plain Copy ink onto a rectangle (backdrops, buffer-to-buffer blits,
+    // stretched fills): clip once, then move whole pixels in the same order as
+    // below. `cols` maps destination to source columns when they differ.
+    if (ink === 0 && storesOpaque && !mask && !quadInv && !orient) {
+      const s32 = pixels32(s);
+      const d32 = pixels32(d);
+      if (s32 && d32) {
+        const forceOpaque = this.depth <= 8;
+        let xFrom = Math.max(0, -dx);
+        let xTo = Math.min(destW, dw - dx);
+        let cols: Int32Array | null = null;
+        if (flipH || srcW !== destW) {
+          cols = new Int32Array(Math.max(0, xTo));
+          for (let x = xFrom; x < xTo; x++) {
+            const sx = sx0 + Math.trunc(((flipH ? destW - 1 - x : x) * srcW) / destW);
+            cols[x] = sx >= 0 && sx < sw ? sx : -1;
+          }
+        } else {
+          xFrom = Math.max(xFrom, -sx0);
+          xTo = Math.min(xTo, sw - sx0);
+        }
+        for (let y = Math.max(0, -dy); y < destH && dy + y < dh; y++) {
+          const sy = sy0 + Math.trunc(((flipV ? destH - 1 - y : y) * srcH) / destH);
+          if (sy < 0 || sy >= sh) continue;
+          const row = sy * sw;
+          let dp = (dy + y) * dw + dx + xFrom;
+          for (let x = xFrom; x < xTo; x++, dp++) {
+            const sx = cols ? cols[x] : sx0 + x;
+            if (sx < 0) continue;
+            const word = s32[row + sx];
+            const a = word >>> 24;
+            if (a === 255) d32[dp] = word;
+            else if (a !== 0) {
+              const di = dp * 4;
+              const out = alphaBlendPixel(
+                word & 0xff, (word >> 8) & 0xff, (word >> 16) & 0xff, a, d[di], d[di + 1], d[di + 2], d[di + 3],
+              );
+              d[di] = out[0];
+              d[di + 1] = out[1];
+              d[di + 2] = out[2];
+              d[di + 3] = forceOpaque ? 255 : out[3];
+            } else if (forceOpaque) d[dp * 4 + 3] = 255;
+          }
+        }
+        if (src.glass && src !== this && !cols && !flipV && srcH === destH) {
+          this.copyGlass(src, dx, dy, sx0, sy0, destW, destH);
+        }
+        return;
+      }
+    }
+    // Source column of every destination column; the quad and rotated paths map per pixel.
+    const straight = !quadInv && !(orient && orientInv !== 0);
+    if (straight) {
+      if (columns.length < destW) columns = new Int32Array(destW);
+      for (let x = 0; x < destW; x++) columns[x] = sx0 + Math.trunc(((flipH ? destW - 1 - x : x) * srcW) / destW);
+    }
+    const srcColumns = columns;
+    // Ink 41 at full blend multiplies an opaque source by the background colour
+    // and stores it: every body part of every avatar is drawn this way.
+    const tints = ink === 41 && blend >= 255;
+    const tintR = (backgroundKeyRgb >> 16) & 0xff;
+    const tintG = (backgroundKeyRgb >> 8) & 0xff;
+    const tintB = backgroundKeyRgb & 0xff;
+    const mayBeGlass = blend > 0 && blend < 255 && this.depth > 8 && (ink === 0 || ink === 8 || ink === 36);
     for (let y = 0; y < destH; y++) {
       const py = dy + y;
       if (py < 0 || py >= dh) continue;
@@ -700,7 +907,10 @@ export class LImage {
         if (px < 0 || px >= dw) continue;
         let sx: number;
         let sy: number;
-        if (quadInv) {
+        if (straight) {
+          sx = srcColumns[x];
+          sy = syRow;
+        } else if (quadInv) {
           const qx = px + 0.5;
           const qy = py + 0.5;
           const w = quadInv[6] * qx + quadInv[7] * qy + quadInv[8];
@@ -710,16 +920,13 @@ export class LImage {
           if (u < 0 || u >= 1 || v < 0 || v >= 1) continue;
           sx = sx0 + Math.trunc(u * srcW);
           sy = sy0 + Math.trunc(v * srcH);
-        } else if (orient && orientInv !== 0) {
+        } else {
+          const o = orient!;
           const u = (px - dx) / destW;
-          sx = sx0 + Math.trunc((orient.e * (u - orient.c) - orient.b * (orientV - orient.f)) * orientInv * srcW);
-          sy = sy0 + Math.trunc((-orient.d * (u - orient.c) + orient.a * (orientV - orient.f)) * orientInv * srcH);
+          sx = sx0 + Math.trunc((o.e * (u - o.c) - o.b * (orientV - o.f)) * orientInv * srcW);
+          sy = sy0 + Math.trunc((-o.d * (u - o.c) + o.a * (orientV - o.f)) * orientInv * srcH);
           if (sx >= sx0 + srcW) sx = sx0 + srcW - 1;
           if (sy >= sy0 + srcH) sy = sy0 + srcH - 1;
-        } else {
-          const fx = flipH ? destW - 1 - x : x;
-          sx = sx0 + Math.trunc((fx * srcW) / destW);
-          sy = syRow;
         }
         if (sx < 0 || sx >= sw || sy < 0 || sy >= sh) continue;
         if (matteMask && matteMask[(sy - sy0) * srcW + (sx - sx0)] === 1) continue;
@@ -727,8 +934,10 @@ export class LImage {
         if (ink === 8 && s[si + 3] === 0) continue;
         if (ink === 1 && s[si + 3] === 0) continue;
         let maskAlpha = 255;
-        if (mask && maskData && sx >= 0 && sx < maskW && sy >= 0 && sy < maskH) {
-          const mi = (sy * maskW + sx) * 4;
+        const mx = sx - maskDx;
+        const my = sy - maskDy;
+        if (mask && maskData && mx >= 0 && mx < maskW && my >= 0 && my < maskH) {
+          const mi = (my * maskW + mx) * 4;
           if (mask.depth <= 8) {
             const luma = ((77 * maskData[mi] + 150 * maskData[mi + 1] + 29 * maskData[mi + 2] + 128) >> 8) & 0xff;
             if (textMask) {
@@ -750,25 +959,73 @@ export class LImage {
           continue;
         }
         const di = (py * dw + px) * 4;
+        if (storesOpaque && maskAlpha === 255 && s[si + 3] === 255) {
+          if (ink !== 36 || ((s[si] << 16) | (s[si + 1] << 8) | s[si + 2]) !== keyRgb) {
+            d[di] = s[si];
+            d[di + 1] = s[si + 1];
+            d[di + 2] = s[si + 2];
+            d[di + 3] = 255;
+          } else if (this.depth <= 8) {
+            d[di + 3] = 255;
+          }
+          continue;
+        }
+        if (tints && maskAlpha === 255 && s[si + 3] === 255) {
+          d[di] = (s[si] * tintR) / 255;
+          d[di + 1] = (s[si + 1] * tintG) / 255;
+          d[di + 2] = (s[si + 2] * tintB) / 255;
+          d[di + 3] = 255;
+          continue;
+        }
+        // Opacity of what is already there: 0 on bare white, else 255 or its glass.
+        let under = 255;
+        if (mayBeGlass && maskAlpha === 255 && d[di + 3] === 255) {
+          under = d[di] === 255 && d[di + 1] === 255 && d[di + 2] === 255 ? 0 : this.glassAt(di >> 2, d) || 255;
+        }
         const out = applyInkPixel(s, si, d, di, ink, blend, backgroundKeyRgb, foreColorRgb, fgExplicit, bgExplicit);
         if (maskAlpha < 255 && out[3] > 0) {
           // Partial mask coverage: composite at the scaled alpha (a straight
           // copy would punch a translucent hole in an opaque destination).
           const covA = Math.trunc((out[3] * maskAlpha) / 255);
-          const [mr, mg, mb, ma] = alphaBlendPixel(out[0], out[1], out[2], covA, d[di], d[di + 1], d[di + 2], d[di + 3]);
-          d[di] = mr;
-          d[di + 1] = mg;
-          d[di + 2] = mb;
-          d[di + 3] = ma;
-        } else {
-          d[di] = out[0];
-          d[di + 1] = out[1];
-          d[di + 2] = out[2];
-          d[di + 3] = out[3];
+          alphaBlendPixel(out[0], out[1], out[2], covA, d[di], d[di + 1], d[di + 2], d[di + 3]);
         }
+        d[di] = out[0];
+        d[di + 1] = out[1];
+        d[di + 2] = out[2];
+        d[di + 3] = out[3];
         if (this.depth <= 8) d[di + 3] = 255;
+        if (under < 255 && s[si + 3] === 255) {
+          this.setGlass(di >> 2, Math.round(blend + (under * (255 - blend)) / 255), d);
+        }
       }
     }
+  }
+
+  /**
+   * Take over the palette slots of `src`, just copied whole and unscaled onto
+   * this image. Several slots can hold the same colour (`floor_fuzzy1` has 33
+   * whites: slot 0 is the background, the rest are floor), so once only the
+   * colours are left `createMatte` cuts pieces of the floor out as background.
+   */
+  adoptSlots(src: LImage, flipH: boolean, flipV: boolean): void {
+    const w = Math.max(0, Math.round(this.width));
+    const h = Math.max(0, Math.round(this.height));
+    const from = src.indicesStale ? null : src.indices;
+    if (!this.takesSlots || src === this || !from || from.length < w * h) return;
+    const slots = new Uint8Array(w * h);
+    const d = this.ensure();
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const slot = from[(flipV ? h - 1 - y : y) * w + (flipH ? w - 1 - x : x)];
+        const i = y * w + x;
+        // Another colour table here: the numbers would mean other colours.
+        const c = this.depth <= 8 ? this.palette?.[slot] : undefined;
+        if (c && (c[0] !== d[i * 4] || c[1] !== d[i * 4 + 1] || c[2] !== d[i * 4 + 2])) return;
+        slots[i] = slot;
+      }
+    }
+    this.indices = slots;
+    this.indicesStale = false;
   }
 
   crop(l: number, t: number, r: number, b: number): LImage {
@@ -797,6 +1054,9 @@ export class LImage {
 
 export class LColor {
   paletteIndex?: number;
+  /** The number a `paletteIndex(n)` colour was made with: painted into an
+   *  indexed image it is that image's own entry n, not the movie palette's. */
+  slot?: number;
   constructor(public red = 0, public green = 0, public blue = 0) {}
 }
 
@@ -807,9 +1067,9 @@ function combineAlpha(srcAlpha: number, blendAlpha: number): number {
   return Math.trunc((srcAlpha * blendAlpha) / 255);
 }
 
-function alphaBlendPixel(sr: number, sg: number, sb: number, sa: number, dr: number, dg: number, db: number, da: number): [number, number, number, number] {
-  if (sa <= 0) return [dr, dg, db, da];
-  if (sa >= 255) return [sr, sg, sb, 255];
+function alphaBlendPixel(sr: number, sg: number, sb: number, sa: number, dr: number, dg: number, db: number, da: number): Int32Array {
+  if (sa <= 0) return pixel(dr, dg, db, da);
+  if (sa >= 255) return pixel(sr, sg, sb, 255);
   // Straight-alpha "over": a_out = sa + da * (1 - sa).
   //
   // The old formula divided the SOURCE term by sa a second time
@@ -828,11 +1088,11 @@ function alphaBlendPixel(sr: number, sg: number, sb: number, sa: number, dr: num
   // change.
   const dw = (da * (255 - sa)) / 255;
   const a = sa + dw;
-  if (a <= 0) return [dr, dg, db, da];
+  if (a <= 0) return pixel(dr, dg, db, da);
   const r = Math.round((sr * sa + dr * dw) / a);
   const g = Math.round((sg * sa + dg * dw) / a);
   const b = Math.round((sb * sa + db * dw) / a);
-  return [r, g, b, Math.round(a)];
+  return pixel(r, g, b, Math.round(a));
 }
 
 function maskAlphaFromPixel(s: Uint8Array, si: number): number {
@@ -865,6 +1125,18 @@ function isFlatOpaqueColour(s: Uint8Array, w: number, h: number): boolean {
 }
 
 
+/** Where applyInkPixel and alphaBlendPixel leave their answer (r, g, b, a). One
+ *  buffer for all, since they run per pixel: read it before the next call. */
+const PIXEL = new Int32Array(4);
+
+function pixel(r: number, g: number, b: number, a: number): Int32Array {
+  PIXEL[0] = r;
+  PIXEL[1] = g;
+  PIXEL[2] = b;
+  PIXEL[3] = a;
+  return PIXEL;
+}
+
 function applyInkPixel(
   s: Uint8Array,
   si: number,
@@ -876,7 +1148,7 @@ function applyInkPixel(
   foreColorRgb = 0x000000,
   fgExplicit = false,
   bgExplicit = false,
-): [number, number, number, number] {
+): Int32Array {
   const sa = s[si + 3];
   let sr = s[si];
   let sg = s[si + 1];
@@ -911,20 +1183,20 @@ function applyInkPixel(
   }
 
   if (ink === 1) {
-    if (sa === 0) return [dr, dg, db, da];
-    return srcRgb === 0xffffff ? [dr, dg, db, da] : [sr, sg, sb, 255];
+    if (sa === 0) return pixel(dr, dg, db, da);
+    return srcRgb === 0xffffff ? pixel(dr, dg, db, da) : pixel(sr, sg, sb, 255);
   }
   if (ink === 2) {
-    return [dr ^ sr, dg ^ sg, db ^ sb, 255];
+    return pixel(dr ^ sr, dg ^ sg, db ^ sb, 255);
   }
   if (ink === 3) {
-    return [Math.trunc((sr + dr) / 2), Math.trunc((sg + dg) / 2), Math.trunc((sb + db) / 2), 255];
+    return pixel(Math.trunc((sr + dr) / 2), Math.trunc((sg + dg) / 2), Math.trunc((sb + db) / 2), 255);
   }
   if (ink === 4) {
-    return [255 - sr, 255 - sg, 255 - sb, 255];
+    return pixel(255 - sr, 255 - sg, 255 - sb, 255);
   }
   if (ink === 5) {
-    return srcRgb === 0 ? [dr, dg, db, da] : [255 - sr, 255 - sg, 255 - sb, 255];
+    return srcRgb === 0 ? pixel(dr, dg, db, da) : pixel(255 - sr, 255 - sg, 255 - sb, 255);
   }
   if (ink === 6) {
     // Not Reverse is NOT a bitwise op here: the corpus's only ink-6 item has a
@@ -935,66 +1207,65 @@ function applyInkPixel(
     // stage/matte.ts (`duotoneRampRgb` is the shared CPU/GPU twin). Both ends of
     // that line are DERIVED from the colour of the sprite's own art (`srcRgb`),
     // so a second item using this ink ramps in its own colour.
-    if (sa === 0) return [dr, dg, db, da];
+    if (sa === 0) return pixel(dr, dg, db, da);
     const [xr, xg, xb] = duotoneRampRgb(dr, dg, db, srcRgb);
-    return sa === 255 ? [xr, xg, xb, 255] : alphaBlendPixel(xr, xg, xb, sa, dr, dg, db, da);
+    return sa === 255 ? pixel(xr, xg, xb, 255) : alphaBlendPixel(xr, xg, xb, sa, dr, dg, db, da);
   }
   if (ink === 7) {
-    return [
+    return pixel(
       Math.trunc(((255 - sr) + dr) / 2),
       Math.trunc(((255 - sg) + dg) / 2),
       Math.trunc(((255 - sb) + db) / 2),
-      255,
-    ];
+      255);
   }
   if (ink === 8) {
-    if (sa === 0) return [dr, dg, db, da];
+    if (sa === 0) return pixel(dr, dg, db, da);
     if (blend < 255) {
       const matteAlpha = Math.trunc((sa * blend) / 255);
-      return matteAlpha === 0 ? [dr, dg, db, da] : alphaBlendPixel(sr, sg, sb, matteAlpha, dr, dg, db, da);
+      return matteAlpha === 0 ? pixel(dr, dg, db, da) : alphaBlendPixel(sr, sg, sb, matteAlpha, dr, dg, db, da);
     }
     return alphaBlendPixel(sr, sg, sb, sa, dr, dg, db, da);
   }
   if (ink === 9) {
     const alpha = combineAlpha(sa, maskAlphaFromPixel(s, si));
-    return alpha === 0 ? [dr, dg, db, da] : alphaBlendPixel(sr, sg, sb, alpha, dr, dg, db, da);
+    return alpha === 0 ? pixel(dr, dg, db, da) : alphaBlendPixel(sr, sg, sb, alpha, dr, dg, db, da);
   }
   if (ink === 36) {
-    if (sa === 0 || srcRgb === (backgroundKeyRgb & 0x00ffffff)) return [dr, dg, db, da];
+    if (sa === 0 || srcRgb === (backgroundKeyRgb & 0x00ffffff)) return pixel(dr, dg, db, da);
     if (blend < 255 || sa < 255) {
       return alphaBlendPixel(sr, sg, sb, combineAlpha(sa, blend), dr, dg, db, da);
     }
-    return [sr, sg, sb, 255];
+    return pixel(sr, sg, sb, 255);
   }
   if (ink === 32) {
     return alphaBlendPixel(sr, sg, sb, combineAlpha(sa, blend), dr, dg, db, da);
   }
   if (ink === 33) {
-    return [Math.min(255, sr + dr), Math.min(255, sg + dg), Math.min(255, sb + db), 255];
+    return pixel(Math.min(255, sr + dr), Math.min(255, sg + dg), Math.min(255, sb + db), 255);
   }
   if (ink === 34) {
-    return [sr + dr, sg + dg, sb + db, 255];
+    return pixel(sr + dr, sg + dg, sb + db, 255);
   }
   if (ink === 35) {
-    return [Math.max(0, dr - sr), Math.max(0, dg - sg), Math.max(0, db - sb), 255];
+    return pixel(Math.max(0, dr - sr), Math.max(0, dg - sg), Math.max(0, db - sb), 255);
   }
-  if (ink === 37 || ink === 40) {
-    if (sa === 0) return [dr, dg, db, da];
-    return [Math.max(sr, dr), Math.max(sg, dg), Math.max(sb, db), 255];
+  if (ink === 37) {
+    if (sa === 0) return pixel(dr, dg, db, da);
+    return pixel(Math.max(sr, dr), Math.max(sg, dg), Math.max(sb, db), 255);
   }
   if (ink === 38) {
     // Subtract WRAPS: "If the color value of the new color is less than 0,
     // Director adds 256" (adobe_director_11.5.txt:3377). The raw difference is
     // returned here and masked on store into the byte buffer; ink 35 above is
     // the clamping Subtract Pin.
-    return [dr - sr, dg - sg, db - sb, 255];
+    return pixel(dr - sr, dg - sg, db - sb, 255);
   }
   if (ink === 39) {
-    if (sa === 0) return [dr, dg, db, da];
-    return [Math.min(sr, dr), Math.min(sg, dg), Math.min(sb, db), 255];
+    if (sa === 0) return pixel(dr, dg, db, da);
+    return pixel(Math.min(sr, dr), Math.min(sg, dg), Math.min(sb, db), 255);
   }
   if (ink === 41) {
-    if (sa === 0) return [dr, dg, db, da];
+    if (sa === 0) return pixel(dr, dg, db, da);
     const br = (backgroundKeyRgb >> 16) & 0xff;
     const bg = (backgroundKeyRgb >> 8) & 0xff;
     const bb = backgroundKeyRgb & 0xff;
@@ -1010,9 +1281,9 @@ function applyInkPixel(
   if (blend < 255) {
     return alphaBlendPixel(sr, sg, sb, combineAlpha(sa, blend), dr, dg, db, da);
   }
-  if (sa === 0) return [dr, dg, db, da];
+  if (sa === 0) return pixel(dr, dg, db, da);
   if (sa < 255) return alphaBlendPixel(sr, sg, sb, sa, dr, dg, db, da);
-  return [sr, sg, sb, 255];
+  return pixel(sr, sg, sb, 255);
 }
 
 export function colorFrom(v: LVal): LColor | null {
@@ -1070,9 +1341,9 @@ export interface MemberHost {
 }
 
 export function isTruthy(v: LVal): boolean {
+  if (typeof v === 'number') return v !== 0;
   if (v === null) return false;
   if (v instanceof LEmptyValue) return false;
-  if (typeof v === 'number') return v !== 0;
   if (typeof v === 'string') return v.length > 0;
   return true;
 }
@@ -1084,7 +1355,25 @@ export function lingoListCompare(x: LVal, y: LVal): number {
   return sx < sy ? -1 : sx > sy ? 1 : 0;
 }
 
+/** Case-insensitive string equality, rejecting on the first letter when both are
+ *  ASCII (most list searches compare strings that differ right there) before
+ *  paying for two lower-cased copies. */
+function equalsFolded(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (a.length === 0 || b.length === 0) return false;
+  let ca = a.charCodeAt(0);
+  let cb = b.charCodeAt(0);
+  if (ca < 128 && cb < 128) {
+    if (ca >= 65 && ca <= 90) ca += 32;
+    if (cb >= 65 && cb <= 90) cb += 32;
+    if (ca !== cb) return false;
+  }
+  return a.toLowerCase() === b.toLowerCase();
+}
+
 export function lingoEquals(a: LVal, b: LVal): boolean {
+  if (typeof a === 'number' && typeof b === 'number') return a === b;
+  if (typeof a === 'string' && typeof b === 'string') return equalsFolded(a, b);
   if (a === null || b === null) {
     if (a === null && typeof b === 'number') return 0 === b;
     if (b === null && typeof a === 'number') return a === 0;
@@ -1096,16 +1385,12 @@ export function lingoEquals(a: LVal, b: LVal): boolean {
     if (b instanceof LEmptyValue && typeof a === 'string') return a.length === 0;
     return false;
   }
-  if (typeof a === 'number' && typeof b === 'number') return a === b;
-  if (typeof a === 'string' && typeof b === 'string') {
-    return a.toLowerCase() === b.toLowerCase();
-  }
   // Lingo symbols fold case (#Info and #info are the SAME symbol) — and `=` is
   // the comparison proplist lookups use, so this is what makes symbol keys and
   // FUSE id lists case-insensitive (getOne/getPos/deleteOne/case-of).
-  if (a instanceof LSymbol && b instanceof LSymbol) return a.name.toLowerCase() === b.name.toLowerCase();
-  if (a instanceof LSymbol && typeof b === 'string') return a.name.toLowerCase() === b.toLowerCase();
-  if (typeof a === 'string' && b instanceof LSymbol) return a.toLowerCase() === b.name.toLowerCase();
+  if (a instanceof LSymbol && b instanceof LSymbol) return equalsFolded(a.name, b.name);
+  if (a instanceof LSymbol && typeof b === 'string') return equalsFolded(a.name, b);
+  if (typeof a === 'string' && b instanceof LSymbol) return equalsFolded(a, b.name);
   if (typeof a === 'number' && typeof b === 'string') {
     const nb = Number(b);
     return !Number.isNaN(nb) && a === nb;
@@ -1309,7 +1594,7 @@ export function duplicateValue(v: LVal): LVal {
   if (v instanceof LList) return new LList(v.items.map(duplicateValue));
   if (v instanceof LPropList) {
     const props = new PropPairs();
-    for (const [k, val] of v.props) props.append(k, duplicateValue(val));
+    v.props.forEach((val, k) => props.append(k, duplicateValue(val)));
     return new LPropList(props);
   }
   if (v instanceof LPoint) return new LPoint(v.locH, v.locV);
@@ -1466,22 +1751,15 @@ export function lingoMultiply(a: LVal, b: LVal): LVal {
   return null;
 }
 
-function divSafe(x: number, d: number): number {
-  return d === 0 ? 0 : x / d;
+/** One element of a division: whole numbers give a whole number, decimals do not. */
+function divide(x: number, d: number, float: boolean): number {
+  if (d === 0) return 0;
+  return float || !Number.isInteger(x) || !Number.isInteger(d) ? x / d : Math.trunc(x / d);
 }
 
-function listDivScalar(a: LList, s: LVal): LList {
-  const n = asNum(s);
-  return new LList(a.items.map((it) => divSafe(asNum(it), n)));
-}
-
-function scalarDivList(s: LVal, a: LList): LList {
-  const n = asNum(s);
-  return new LList(a.items.map((it) => divSafe(n, asNum(it))));
-}
-
-function listDivList(a: LList, b: LList): LList {
-  return new LList(a.items.map((it, i) => divSafe(asNum(it), asNum(b.items[i] ?? 0))));
+/** A list holding any decimal is a list of decimals, its whole-valued ones too. */
+function hasDecimals(l: LList): boolean {
+  return l.items.some((v) => typeof v === 'number' && !Number.isInteger(v));
 }
 
 /**
@@ -1497,10 +1775,21 @@ function listDivList(a: LList, b: LList): LList {
  * the dimmer never applies a preset. Returns null when neither side is a list
  * so the interpreter keeps its float-aware scalar path.
  */
-export function lingoDivide(a: LVal, b: LVal): LVal {
-  if (a instanceof LList && b instanceof LList) return listDivList(a, b);
-  if (a instanceof LList) return listDivScalar(a, b);
-  if (b instanceof LList) return scalarDivList(a, b);
+export function lingoDivide(a: LVal, b: LVal, float = false): LVal {
+  if (a instanceof LList) {
+    const f = float || hasDecimals(a) || (b instanceof LList && hasDecimals(b));
+    return new LList(a.items.map((it, i) => divide(asNum(it), asNum(b instanceof LList ? b.items[i] ?? 0 : b), f)));
+  }
+  if (b instanceof LList) {
+    const f = float || hasDecimals(b);
+    return new LList(b.items.map((it) => divide(asNum(a), asNum(it), f)));
+  }
+  if (a instanceof LPoint || a instanceof LRect) {
+    const by = (i: number): number =>
+      b instanceof LPoint ? (i % 2 ? b.locV : b.locH) : b instanceof LRect ? [b.left, b.top, b.right, b.bottom][i] : asNum(b);
+    if (a instanceof LPoint) return new LPoint(divide(a.locH, by(0), float), divide(a.locV, by(1), float));
+    return new LRect(divide(a.left, by(0), float), divide(a.top, by(1), float), divide(a.right, by(2), float), divide(a.bottom, by(3), float));
+  }
   return null;
 }
 

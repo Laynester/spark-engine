@@ -48,7 +48,6 @@ const MDP1_HEADER = 11;
 const MDP1_MIN = MDP1_HEADER + 4;
 
 /** Director member header + chunk header, taken byte-for-byte from photo 31. */
-const DIR_HEADER = 60;
 const DIR_CHUNK = 0x3c;
 const DIR_DATA = DIR_CHUNK + 8;
 

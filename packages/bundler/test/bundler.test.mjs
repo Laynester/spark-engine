@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildBundle, buildSparkBundle, readSpark, isSparkBytes, encodePalette, isPaletteBytes } from '../dist/index.js';
 import { unzipSync, zlibSync } from 'fflate';
-import { decodePng, decodePix8, isPix8, BundleLoader, DirectorEngine } from '@spark/runtime';
+import { decodePng, decodePix8, isPix8, BundleLoader, DirectorEngine, LSymbol } from '@spark/runtime';
 
 function makeFixture() {
   const dir = mkdtempSync(join(tmpdir(), 'spark-bundle-'));
@@ -371,6 +371,38 @@ test('truecolor PNGs with a palette companion re-index to NATURAL palette slots'
   const got = decodePix8(raw, triplets);
   assert.deepEqual([...got.indices], [0, 255, 255, 0], 'white stays on matte key slot 0, black on slot 255');
   assert.deepEqual([...got.rgba], [...rgba], 'PIX8 rgba pixel-identical to the truecolor source');
+});
+
+test('truecolor PNGs WITHOUT a palette companion stay truecolor: a paletteRef cannot recolour them', async () => {
+  // Regression (v31 toolbar icons drawn yellow/pink): the bundler re-indexes
+  // such art in first-seen order to save space. The window scripts then set
+  // `image.paletteRef = #systemMac` on every element that names no palette, and
+  // those invented slot numbers were looked up in the Mac table.
+  const dir = makeFixture();
+  const rgba = new Uint8Array([
+    255, 204, 153, 255, 255, 255, 255, 255, 30, 132, 224, 255,
+    0, 0, 0, 255, 201, 50, 55, 255, 255, 204, 153, 255,
+  ]);
+  writeFileSync(join(dir, 'hh_demo', '0005_bitmap_icon.png'), buildTruecolorPng(3, 2, rgba));
+  const { spark, manifest } = buildSparkBundle(dir);
+  const { index, body } = readSpark(spark);
+  const bmp = manifest.casts[0].members.find((m) => m.name === 'icon');
+  const [off, len] = index[bmp.file];
+  assert.ok(isPix8(body.subarray(off, off + len)), 'still shipped compactly');
+
+  const loader = new BundleLoader();
+  loader.register(spark);
+  const e = new DirectorEngine();
+  await e.loadCast(loader, 'hh_demo');
+  const member = e.casts[0].members.get(5);
+  assert.equal(member.palette, undefined, 'the storage table is not a member palette');
+  const img = e.memberImage(member);
+  assert.deepEqual([...img.data], [...rgba]);
+  assert.ok(!img.indices, 'the storage indices are not palette indices');
+  for (const name of ['systemMac', 'systemWin']) {
+    e.interp.setPropValue(img, 'paletteRef', new LSymbol(name));
+    assert.deepEqual([...img.data], [...rgba], `#${name} leaves truecolor pixels alone`);
+  }
 });
 
 test('.pal companions attach to bitmap members; palette members stay separate', () => {

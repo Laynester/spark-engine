@@ -51,6 +51,19 @@ canvas {
   display: block;
 }
 
+/*
+ * The hotel client page's own chrome (see index.html). habboclient.css positions
+ * #clientembed absolutely — it is the plugin replace target, sized by
+ * HabboClientUtils.hideLoader — so the container has to carry the movie's box
+ * (960x540, `body.wide`) or the stage collapses to nothing.
+ */
+#clientembed-container {
+  position: relative;
+  width: 960px;
+  height: 540px;
+  overflow: hidden;
+}
+
 .log {
   width: min(964px, 92vw);
   height: 380px;

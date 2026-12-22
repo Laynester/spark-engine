@@ -1,6 +1,7 @@
 import { asNum, colorFrom, fontStyleFlags, LImage } from '../lingo/values.js';
 import type { Member } from '../engine/members.js';
 import { alignmentName, cssFontFor } from '../engine/engine.js';
+import { layoutField, type FieldLayout } from './caret.js';
 
 /** Measured glyph box (ascent + descent) per font signature; the caret asks
  *  once per frame while a field is focused, so measure once per font. */
@@ -23,76 +24,109 @@ export function textMemberLineMetrics(member: Member): { glyphH: number; lineH: 
   const style = fontStyleFlags(member.fontStyle);
   const effWeight = style.bold ? '700' : weight;
   const key = `${style.italic ? 'italic ' : ''}${effWeight} ${size}px ${family}`;
+  const mctx = fontMetricsCtx();
   const cached = glyphHeightCache.get(key);
   if (cached !== undefined) return { glyphH: cached, lineH };
   let glyphH = size + 1;
-  if (typeof document !== 'undefined') {
-    const mctx = document.createElement('canvas').getContext('2d');
-    if (mctx) {
-      mctx.font = key;
-      const bbA = (mctx.measureText('M') as { fontBoundingBoxAscent?: number }).fontBoundingBoxAscent;
-      const bbD = (mctx.measureText('M') as { fontBoundingBoxDescent?: number }).fontBoundingBoxDescent;
-      if (typeof bbA === 'number' && isFinite(bbA) && bbA > 0) {
-        glyphH = Math.round(bbA + (typeof bbD === 'number' && isFinite(bbD) ? bbD : 0));
-      }
+  if (mctx) {
+    mctx.font = key;
+    const { fontBoundingBoxAscent: bbA, fontBoundingBoxDescent: bbD } = mctx.measureText('M') as Partial<TextMetrics>;
+    if (typeof bbA === 'number' && isFinite(bbA) && bbA > 0) {
+      glyphH = Math.round(bbA + (typeof bbD === 'number' && isFinite(bbD) ? bbD : 0));
     }
   }
   glyphHeightCache.set(key, glyphH);
   return { glyphH, lineH };
 }
 
-/** One shared 2D context for font metrics — the live caret and the selection
- *  highlight ask it every frame while a field is focused. */
-let metricsCtx: CanvasRenderingContext2D | null | undefined;
+/** Advance width per font and character: the pixel faces are laid out one glyph
+ *  at a time, so the same few letters are measured over and over. */
+const charWidthCache = new Map<string, Map<string, number>>();
 
-function fontMetricsCtx(): CanvasRenderingContext2D | null {
-  if (metricsCtx === undefined) {
-    metricsCtx = typeof document !== 'undefined' ? document.createElement('canvas').getContext('2d') : null;
-  }
-  return metricsCtx;
+function charWidth(ctx: CanvasRenderingContext2D, font: string, ch: string): number {
+  let widths = charWidthCache.get(font);
+  if (!widths) charWidthCache.set(font, (widths = new Map()));
+  let w = widths.get(ch);
+  if (w === undefined) widths.set(ch, (w = ctx.measureText(ch).width));
+  return w;
 }
 
-/**
- * The x offset of `index` inside a text member's own rendered text: the width of
- * everything before it, in the field's font. The live PIXI text lays glyphs out
- * with subpixel advances while the rasterizer snaps each character to an integer
- * column, so a caret or a selection highlight measured here can sit a pixel or
- * two off the glyphs — close enough to show which run is selected.
- */
-export function textMemberPrefixWidth(member: Member, text: string, index: number): number {
-  const i = Math.max(0, Math.min(index, text.length));
-  if (i <= 0) return 0;
+/** Forget measurements taken before a web font arrived: they describe the
+ *  fallback face the browser substituted for it. */
+export function clearFontMetrics(): void {
+  glyphHeightCache.clear();
+  charWidthCache.clear();
+  fieldLineCache.clear();
+}
+
+/** The measuring context, and the document its canvas belongs to. */
+let metrics: { doc: Document; ctx: CanvasRenderingContext2D | null } | null = null;
+
+/** One shared 2D context for measuring — the live caret and the selection
+ *  highlight ask it every frame while a field is focused. */
+function fontMetricsCtx(): CanvasRenderingContext2D | null {
+  if (typeof document === 'undefined') return null;
+  if (metrics?.doc !== document) {
+    metrics = { doc: document, ctx: document.createElement('canvas').getContext('2d') };
+    clearFontMetrics();
+  }
+  return metrics.ctx;
+}
+
+function memberFont(member: Member): { css: string; size: number } {
   const size = Math.max(1, Math.round(asNum(member.fontSize ?? 0) || 12));
   const { family, weight } = cssFontFor(member.font);
   const style = fontStyleFlags(member.fontStyle);
-  const effWeight = style.bold ? '700' : weight;
-  const ctx = fontMetricsCtx();
-  if (!ctx) return i * Math.max(1, Math.round(size / 2));
-  ctx.font = `${style.italic ? 'italic ' : ''}${effWeight} ${size}px ${family}`;
-  return ctx.measureText(text.slice(0, i)).width;
+  return { css: `${style.italic ? 'italic ' : ''}${style.bold ? '700' : weight} ${size}px ${family}`, size };
 }
 
+/** Text width in the member's font. */
+export function textMemberMeasure(member: Member): (text: string) => number {
+  const { css, size } = memberFont(member);
+  const ctx = fontMetricsCtx();
+  if (!ctx) return (text) => text.length * Math.max(1, Math.round(size / 2));
+  ctx.font = css;
+  return (text) => {
+    if (ctx.font !== css) ctx.font = css;
+    return text ? ctx.measureText(text).width : 0;
+  };
+}
+
+/** Line pitch per font signature, see fieldLineHeight. */
+const fieldLineCache = new Map<string, number>();
+
 /**
- * The caret offset nearest a click inside the text block: `x` is measured from
- * the block's left edge (see textMemberPrefixWidth). A tie rounds toward the
- * earlier offset, and a click outside the run clamps to its end. Prefix widths
- * only ever grow, so the search bisects instead of measuring `text.length`
- * prefixes on every pointer move of a drag.
+ * Director's own line pitch for a field: the font's ascent + descent, rounded
+ * up. The window files record what the authoring tool computed for a member:
+ * 11 for 9 px Volter, 16 for 14 px, 21 for 18 px, 81 for 72 px. Measured at a
+ * large size because browsers round the box of a small font.
  */
-export function textMemberCaretAt(member: Member, text: string, x: number): number {
-  const n = text.length;
-  if (n === 0) return 0;
-  let lo = 0;
-  let hi = n;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (textMemberPrefixWidth(member, text, mid) < x) lo = mid + 1;
-    else hi = mid;
+function fieldLineHeight(member: Member): number {
+  const { css, size } = memberFont(member);
+  let h = fieldLineCache.get(css);
+  if (h !== undefined) return h;
+  // The browser reads a smaller box than Windows did from the same Volter file.
+  h = Math.ceil(size * 1.125);
+  const ctx = css.endsWith(' Volter') ? null : fontMetricsCtx();
+  if (ctx) {
+    ctx.font = css.replace(`${size}px`, '1000px');
+    const { fontBoundingBoxAscent: up, fontBoundingBoxDescent: down } = ctx.measureText('M') as Partial<TextMetrics>;
+    if (up && isFinite(up)) h = Math.ceil(((up + (down || 0)) * size) / 1000 - 0.01);
   }
-  const after = Math.max(0, lo - 1);
-  const a = textMemberPrefixWidth(member, text, after);
-  const b = textMemberPrefixWidth(member, text, lo);
-  return Math.abs(x - a) <= Math.abs(x - b) ? after : lo;
+  fieldLineCache.set(css, h);
+  return h;
+}
+
+/** Lay out a member shown live in a box `width` wide. */
+export function textMemberFieldLayout(member: Member, width: number): FieldLayout {
+  const fixed = Math.round(asNum(member.fixedLineSpace ?? 0) || 0);
+  return layoutField(member.text ?? '', textMemberMeasure(member), {
+    width,
+    wrap: asNum(member.wordWrap ?? 0) === 1,
+    align: alignmentName(member.alignment),
+    lineH: fixed > 0 ? textMemberLineMetrics(member).lineH : fieldLineHeight(member),
+    glyphH: textMemberLineMetrics(member).glyphH,
+  });
 }
 
 export function rasterizeTextMember(member: Member): LImage | null {
@@ -128,16 +162,19 @@ export function rasterizeTextMember(member: Member): LImage | null {
   const aaProp = member.textProps?.get('antialias');
   const harden = pixelFace || (aaProp !== undefined && aaProp !== null && asNum(aaProp) === 0);
   const wrap = asNum(member.wordWrap ?? 0) === 1;
-  let lines: TextLine[] = hardLines.map((l, i) => ({
-    text: l,
-    start: hardLines.slice(0, i).reduce((a, x) => a + x.length + 1, 0),
-  }));
+  let lineStart = 0;
+  let lines: TextLine[] = hardLines.map((l) => {
+    const start = lineStart;
+    lineStart += l.length + 1;
+    return { text: l, start };
+  });
   if (text) {
-    const mctx = document.createElement('canvas').getContext('2d');
+    const mctx = fontMetricsCtx();
     if (mctx) {
       mctx.font = fontStr;
       {
         fontLH = textMemberLineMetrics(member).glyphH;
+        mctx.font = fontStr;
         if (fixed > 0) {
           const leading = Math.max(0, fixed - fontLH);
           const vOverflow = Math.max(0, fontLH - fixed);
@@ -160,6 +197,14 @@ export function rasterizeTextMember(member: Member): LImage | null {
       }
     }
   }
+  if (!text) {
+    const blank = new LImage(w, h);
+    blank.ensure();
+    blank.dirty = true;
+    return blank;
+  }
+  // A fresh canvas per member, on purpose: Chrome moves one that is read back
+  // repeatedly to its CPU rasterizer, whose glyph edges come out different.
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
@@ -171,82 +216,81 @@ export function rasterizeTextMember(member: Member): LImage | null {
   const col = hasCol ? colorFrom(colorVal) : null;
   const effCol = col ?? { red: 0, green: 0, blue: 0 };
 
-  if (text) {
-    const align = alignmentName(member.alignment);
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'top';
-    ctx.font = fontStr;
-    const styles = member.chunkStyles;
-    const hasChunkStyles = !!styles && styles.length > 0;
-    let y = glyphTop0;
-    for (const ln of lines) {
-      if (ln.text) {
-        // Per-character fillText snaps every glyph to an integer column so a
-        // whole-run blob's subpixel advance drift can't flip stroke thickness
-        // with the box width parity (pixel fonts render fatter at even widths
-        // otherwise). Center/right start from the measured line width, rounded.
-        // A real face is a normal vector font: it is drawn a RUN at a time so
-        // the browser keeps its advances and kerning (per-glyph columns left
-        // the letters unevenly spaced).
-        const tw = Math.max(0, ctx.measureText(ln.text).width);
-        const x0 = align === 'center' ? Math.round((w - tw) / 2) : align === 'right' ? Math.max(0, Math.round(w - 1 - tw)) : 0;
-        if (hasChunkStyles) {
-          let cx = x0;
-          let i = 0;
-          while (i < ln.text.length) {
-            const st = chunkStyleAt(styles!, ln.start + i);
-            let j = i + 1;
-            while (j < ln.text.length && styleKey(st) === styleKey(chunkStyleAt(styles!, ln.start + j))) j++;
-            const run = ln.text.slice(i, j);
-            const runFontVal = st?.font ?? member.font;
-            const rstyle = fontStyleFlags(st?.fontStyle ?? member.fontStyle);
-            const rcf = cssFontFor(runFontVal);
-            const rw = rstyle.bold ? '700' : rcf.weight;
-            ctx.font = `${rstyle.italic ? 'italic ' : ''}${rw} ${size}px ${rcf.family}`;
-            const runColVal = st?.color ?? member.color;
-            const rc = runColVal !== undefined && runColVal !== null ? colorFrom(runColVal) : null;
-            const runCol = rc ?? effCol;
-            ctx.fillStyle = `rgb(${runCol.red},${runCol.green},${runCol.blue})`;
-            const runPixelFace = rcf.family === 'Volter';
-            if (runPixelFace) {
-              for (let k = 0; k < run.length; k++) {
-                ctx.fillText(run[k], Math.round(cx), y);
-                cx += ctx.measureText(run[k]).width;
-              }
-            } else {
-              ctx.fillText(run, cx, y);
-              cx += ctx.measureText(run).width;
-            }
-            i = j;
-          }
-        } else {
-          ctx.fillStyle = `rgb(${effCol.red},${effCol.green},${effCol.blue})`;
-          if (pixelFace) {
-            let cx = x0;
-            for (let k = 0; k < ln.text.length; k++) {
-              const ch = ln.text[k];
-              ctx.fillText(ch, Math.round(cx), y);
-              cx += ctx.measureText(ch).width;
+  const align = alignmentName(member.alignment);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.font = fontStr;
+  const styles = member.chunkStyles;
+  const hasChunkStyles = !!styles && styles.length > 0;
+  let y = glyphTop0;
+  for (const ln of lines) {
+    if (ln.text) {
+      // Per-character fillText snaps every glyph to an integer column so a
+      // whole-run blob's subpixel advance drift can't flip stroke thickness
+      // with the box width parity (pixel fonts render fatter at even widths
+      // otherwise). Center/right start from the measured line width, rounded.
+      // A real face is a normal vector font: it is drawn a RUN at a time so
+      // the browser keeps its advances and kerning (per-glyph columns left
+      // the letters unevenly spaced).
+      const tw = Math.max(0, ctx.measureText(ln.text).width);
+      const x0 = align === 'center' ? Math.round((w - tw) / 2) : align === 'right' ? Math.max(0, Math.round(w - 1 - tw)) : 0;
+      if (hasChunkStyles) {
+        let cx = x0;
+        let i = 0;
+        while (i < ln.text.length) {
+          const st = chunkStyleAt(styles!, ln.start + i);
+          let j = i + 1;
+          while (j < ln.text.length && styleKey(st) === styleKey(chunkStyleAt(styles!, ln.start + j))) j++;
+          const run = ln.text.slice(i, j);
+          const runFontVal = st?.font ?? member.font;
+          const rstyle = fontStyleFlags(st?.fontStyle ?? member.fontStyle);
+          const rcf = cssFontFor(runFontVal);
+          const rw = rstyle.bold ? '700' : rcf.weight;
+          const runFont = `${rstyle.italic ? 'italic ' : ''}${rw} ${size}px ${rcf.family}`;
+          ctx.font = runFont;
+          const runColVal = st?.color ?? member.color;
+          const rc = runColVal !== undefined && runColVal !== null ? colorFrom(runColVal) : null;
+          const runCol = rc ?? effCol;
+          ctx.fillStyle = `rgb(${runCol.red},${runCol.green},${runCol.blue})`;
+          const runPixelFace = rcf.family === 'Volter';
+          if (runPixelFace) {
+            for (let k = 0; k < run.length; k++) {
+              ctx.fillText(run[k], Math.round(cx), y);
+              cx += charWidth(ctx, runFont, run[k]);
             }
           } else {
-            ctx.fillText(ln.text, x0, y);
+            ctx.fillText(run, cx, y);
+            cx += ctx.measureText(run).width;
           }
-          if (style.underline && ln.text) {
-            const ty = Math.min(h - 1, Math.round(y + size * 0.9));
-            ctx.fillRect(Math.round(x0), ty, Math.max(1, Math.ceil(tw)), 1);
+          i = j;
+        }
+      } else {
+        ctx.fillStyle = `rgb(${effCol.red},${effCol.green},${effCol.blue})`;
+        if (pixelFace) {
+          let cx = x0;
+          for (let k = 0; k < ln.text.length; k++) {
+            const ch = ln.text[k];
+            ctx.fillText(ch, Math.round(cx), y);
+            cx += charWidth(ctx, fontStr, ch);
           }
+        } else {
+          ctx.fillText(ln.text, x0, y);
+        }
+        if (style.underline && ln.text) {
+          const ty = Math.min(h - 1, Math.round(y + size * 0.9));
+          ctx.fillRect(Math.round(x0), ty, Math.max(1, Math.ceil(tw)), 1);
         }
       }
-      y += lineH;
     }
+    y += lineH;
   }
 
   const px = ctx.getImageData(0, 0, w, h).data;
-  if (text && harden) {
+  if (harden) {
     hardenTextAlpha(px, (effCol.red << 16) | (effCol.green << 8) | effCol.blue);
   }
   const img = new LImage(w, h);
-  img.data = new Uint8Array(px);
+  img.data = new Uint8Array(px.buffer);
   img.dirty = true;
   return img;
 }

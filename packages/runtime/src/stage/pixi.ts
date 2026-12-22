@@ -2,20 +2,33 @@
 // clobbered the built-ins Pixi needs by the time we get here, and Pixi reads
 // Array.prototype.reduce while its module initializes (see legacy/reclaim.ts).
 import '../legacy/reclaim.js';
-import { Application, BufferImageSource, Container, Graphics, Rectangle, Sprite, Text, Texture, type BLEND_MODES } from 'pixi.js';
+import { Application, BufferImageSource, Container, Graphics, Rectangle, Sprite, Text, Texture, type TextStyleOptions } from 'pixi.js';
 import 'pixi.js/advanced-blend-modes';
-import { alignmentName, type ChannelVisual, type DirectorEngine, type StageAdapter } from '../engine/engine.js';
+import { type ChannelVisual, type DirectorEngine, type StageAdapter } from '../engine/engine.js';
 import type { Channel } from '../engine/sprites.js';
-import { LImage, LList, LObject, LPoint, LPropList, LSpriteRef, LSymbol } from '../lingo/values.js';
+import { asNum, LImage, LList, LObject, LPoint, LPropList, LSpriteRef, LSymbol, type LVal } from '../lingo/values.js';
+import { cursorArt, cursorKey, systemCursor } from './cursor.js';
 import type { ShapeDef } from '../engine/members.js';
-import { applyMaskAlpha, bakeEdgeBackground, bakeInputsForImage, bakeModeForInk, bakeSurface, blendFilterMode, blendModeForInk, cornersAreNearWhite, spritePixelHitTest, setMatteIdentityFill, tintSpriteBackground, tintSpriteDarken, DARKEST_BLEND_MODE, LIGHTEST_BLEND_MODE, REVERSE_BLEND_MODE, SUBTRACT_BLEND_MODE, SUBTRACT_WRAP_BLEND_MODE, type BakeMode } from './matte.js';
-import { caretBlinkOn, caretBox, caretX } from './caret.js';
-import { textMemberCaretAt, textMemberLineMetrics, textMemberPrefixWidth } from './text.js';
+import { applyMaskAlpha, bakeEdgeBackground, bakeInputsForImage, bakeModeForInk, bakeSurface, blendFilterMode, blendModeForInk, cornersAreNearWhite, maskPixels, spritePixelHitTest, setMatteIdentityFill, tintSpriteBackground, tintSpriteDarken, DARKEST_BLEND_MODE, LIGHTEST_BLEND_MODE, SUBTRACT_BLEND_MODE, type BakeMode, type PixelMask } from './matte.js';
+import { caretBlinkOn, fieldIndexAt, fieldMove, fieldPoint, scrollTo, type FieldLayout } from './caret.js';
+import { textMemberFieldLayout, textMemberMeasure } from './text.js';
 import { registerInkBlendFilters } from './blendFilters.js';
 import { perf, perfEnabled, perfFrame, perfTimeBake, type PerfMilestone } from '../perf.js';
 import type { DevSnapshot } from './devOverlay.js';
 import { decodeImage } from '../engine/pix8.js';
 
+
+/**
+ * A texture source over raw RGBA pixels. Pixi's `destroy` lets go of `resource`
+ * but not of the constructor options, and its pooled batches go on pointing at
+ * destroyed sources: every texture replaced in a room change kept its whole
+ * pixel buffer alive through `options.resource`.
+ */
+export function pixelSource(pixels: Uint8Array | Uint8ClampedArray, width: number, height: number): BufferImageSource {
+  const source = new BufferImageSource({ resource: pixels, width, height, format: 'rgba8unorm', scaleMode: 'nearest' });
+  (source as unknown as { options: object }).options = {};
+  return source;
+}
 
 interface ChannelNode {
   container: Container;
@@ -39,21 +52,24 @@ interface ChannelNode {
   hitBufH?: number;
   bakeBuf?: Uint8ClampedArray;
   bakeMode?: BakeMode | null;
+  /** Ink 9: the mask a live image is seen through. */
+  mask?: PixelMask;
   baseW?: number;
   baseH?: number;
   shape?: ShapeDef;
-  textObj?: Text;
+  /** A live field: its layout, and the container (scrolled as one) holding the
+   *  text lines, the selection band, the caret and the selected glyphs. */
+  field?: FieldLayout;
+  fieldBox?: Container;
+  fieldStyle?: TextStyleOptions;
   caret?: Graphics;
-  /** The selection highlight, drawn UNDER the text run it covers. */
   caretHilite?: Graphics;
-  /** The selected glyphs, redrawn over the highlight in `caretBg`. */
-  caretText?: Text;
+  caretText?: Container;
   /** The field's background colour — the reverse of `caretColor`. */
   caretBg?: number | string;
   caretColor?: number | string;
-  caretX?: number;
-  caretY?: number;
-  caretH?: number;
+  /** When the caret last moved: it blinks from there, so it shows while typing. */
+  caretSince?: number;
   /** Cached caret/highlight geometry key (see syncCaret). */
   caretKey?: string;
   hitW?: number;
@@ -63,6 +79,9 @@ interface ChannelNode {
   bgFillScanDirty?: boolean;
   bgFillTransparent?: boolean;
   keyedBuf?: Uint8Array;
+  /** What `refreshChannel` last drew (see `drawnStateChanged`). */
+  drawnState?: unknown[];
+  hadBgFill?: boolean;
 }
 
 interface BlobEntry {
@@ -118,6 +137,34 @@ export function inverseDirectorTransformPoint(
   if ((flipH === 1) !== mirrored) tx = 2 * locH - tx;
   if (flipV === 1) ty = 2 * locV - ty;
   return { tx, ty };
+}
+
+/**
+ * The art pixel a sprite draws at stage pixel (x, y), or null when it draws
+ * none there. `left`/`top` is the untransformed box, `w`/`h` its drawn size and
+ * `sw`/`sh` the art's size.
+ *
+ * The point tested is the pixel's CENTRE and the far edges are exclusive. With
+ * the pixel's corner and inclusive edges a sprite claimed one column and one row
+ * it does not draw, and a mirrored one was off by a pixel throughout: clicks on
+ * the floor just beside a flipped avatar selected the avatar.
+ */
+export function spritePixelAt(
+  s: { rotation: number; skew: number; flipH: number; flipV: number; locH: number; locV: number },
+  left: number,
+  top: number,
+  w: number,
+  h: number,
+  sw: number,
+  sh: number,
+  x: number,
+  y: number,
+): { px: number; py: number } | null {
+  const { tx, ty } = inverseDirectorTransformPoint(s.rotation || 0, s.skew || 0, s.flipH, s.flipV, s.locH, s.locV, x + 0.5, y + 0.5);
+  const dx = tx - left;
+  const dy = ty - top;
+  if (dx < 0 || dy < 0 || dx >= w || dy >= h) return null;
+  return { px: Math.floor((dx * sw) / w), py: Math.floor((dy * sh) / h) };
 }
 
 /**
@@ -304,7 +351,8 @@ export class PixiStage implements StageAdapter {
   app!: Application;
   private nodes = new Map<number, ChannelNode>();
   private blobCache = new Map<Uint8Array, Map<string, BlobEntry>>();
-  private freeBlobs: BlobEntry[] = [];
+  /** Unused entries kept for reuse, least recently released first. */
+  private freeBlobs = new Set<BlobEntry>();
   private static readonly BLOB_CACHE_CAP = 256;
   private layer!: Container;
   private background!: Graphics;
@@ -346,15 +394,28 @@ export class PixiStage implements StageAdapter {
     this.layer.sortableChildren = true;
     this.app.stage.addChild(this.layer);
 
+    // Draw only when something changed (see `draw`), not on every display frame.
+    this.app.ticker.remove(this.app.render, this.app);
+
     this.app.stage.eventMode = 'static';
+    // The movie does its own hit testing on displayed pixels; pixi only has to
+    // report where the pointer is, not walk every sprite on each move.
+    this.app.stage.interactiveChildren = false;
     this.app.stage.hitArea = this.app.screen;
     this.pointerCleanup = bindPointerEvents(
       { stage: this.app.stage, canvas: this.app.canvas, view: window },
       {
         down: (x, y) => this.pointer('mouseDown', x, y),
         up: (x, y) => this.pointer('mouseUp', x, y),
-        move: (x, y) => this.pointer('mouseMove', x, y),
-        leave: () => void this.engine.pointerLost(),
+        move: (x, y) => {
+          this.mouseAt = { x, y };
+          this.pointer('mouseMove', x, y);
+          this.syncCursor();
+        },
+        leave: () => {
+          this.mouseAt = null;
+          this.engine.pointerLost();
+        },
         blur: () => void this.engine.focusLost(),
       },
     );
@@ -370,7 +431,8 @@ export class PixiStage implements StageAdapter {
       const frameMs = 1000 / Math.max(1, this.engine.frameTempo);
       this.frameAcc += dt;
       if (this.frameAcc > frameMs * 2) this.frameAcc = frameMs * 2;
-      if (this.frameAcc >= frameMs) {
+      const ticked = this.frameAcc >= frameMs;
+      if (ticked) {
         this.frameAcc -= frameMs;
         if (perfEnabled()) {
           const t0 = performance.now();
@@ -389,7 +451,62 @@ export class PixiStage implements StageAdapter {
       }
       this.syncBackBuffer();
       this.syncCaret();
+      if (ticked) this.syncCursor();
+      this.draw(now);
     });
+  }
+
+  /** Where the mouse is over the canvas, or null when it is elsewhere. */
+  private mouseAt: { x: number; y: number } | null = null;
+  private cursorShown = '';
+  private cursorCss = new Map<string, string>();
+
+  /** Show the cursor the movie wants under the mouse. The sprite is the one a
+   *  click would reach, and it can change with the mouse still. */
+  private syncCursor(): void {
+    if (!this.mouseAt) return;
+    const css = this.cssForCursor(this.engine.cursorOver(this.hitTest(this.mouseAt.x, this.mouseAt.y, { onlyScripted: true })));
+    if (css === this.cursorShown) return;
+    this.cursorShown = css;
+    // pixi writes the canvas style itself on pointer events, from the stage's cursor.
+    this.app.stage.cursor = css;
+    this.app.canvas.style.cursor = css;
+  }
+
+  private cssForCursor(value: LVal): string {
+    if (!(value instanceof LList)) return systemCursor(asNum(value));
+    const key = cursorKey(value);
+    const known = this.cursorCss.get(key);
+    if (known) return known;
+    const art = cursorArt(value, (v) => this.engine.cursorMember(v));
+    // No art, or its cast is not in yet: the arrow, and ask again.
+    if (!art) return 'default';
+    const canvas = document.createElement('canvas');
+    canvas.width = art.width;
+    canvas.height = art.height;
+    canvas.getContext('2d')!.putImageData(new ImageData(art.rgba, art.width, art.height), 0, 0);
+    const css = `url(${canvas.toDataURL()}) ${art.hotX} ${art.hotY}, pointer`;
+    this.cursorCss.set(key, css);
+    return css;
+  }
+
+  private needsDraw = true;
+  private lastDrawT = 0;
+  /** A still stage is redrawn this often anyway: it covers what the stage cannot
+   *  see happen (a restored WebGL context) at a negligible cost. */
+  private static readonly IDLE_DRAW_MS = 1000;
+
+  /**
+   * Render if anything on the stage changed since the last time. The movie moves
+   * at its own tempo (24 fps) and a room is often completely still, while the
+   * display asks for 60-144 frames a second: drawing each of those repeated an
+   * identical picture. Everything that alters the picture sets `needsDraw`.
+   */
+  private draw(now: number): void {
+    if (!this.needsDraw && now - this.lastDrawT < PixiStage.IDLE_DRAW_MS) return;
+    this.needsDraw = false;
+    this.lastDrawT = now;
+    this.app.render();
   }
 
   /**
@@ -411,7 +528,9 @@ export class PixiStage implements StageAdapter {
     const backBuffer = (this.app.renderer as unknown as { backBuffer?: { useBackBuffer?: boolean } }).backBuffer;
     if (!backBuffer || typeof backBuffer.useBackBuffer !== 'boolean') return;
     const needs = this._blendFilterChannels.size > 0;
-    if (backBuffer.useBackBuffer !== needs) backBuffer.useBackBuffer = needs;
+    if (backBuffer.useBackBuffer === needs) return;
+    backBuffer.useBackBuffer = needs;
+    this.needsDraw = true;
   }
 
   /**
@@ -525,7 +644,7 @@ export class PixiStage implements StageAdapter {
       textures: liveTextures,
       // Blob textures kept alive in the reuse cache (not on stage, so not part
       // of `textures`) — a climbing count here is a real disposal problem.
-      idleTextures: this.freeBlobs.length,
+      idleTextures: this.freeBlobs.size,
       frames: perf.frames,
       ticks: perf.ticks,
       tickMs: perf.tickMs,
@@ -558,98 +677,101 @@ export class PixiStage implements StageAdapter {
     return type === 1 ? 'webgl' : type === 2 ? 'webgpu' : type === 4 ? 'canvas' : `type ${String(type)}`;
   }
 
+  /** The focused field's scroll offset. Kept outside the node, which every
+   *  typed character rebuilds. */
+  private fieldScroll = { channel: 0, x: 0, y: 0 };
+
   /**
    * The insertion point and the selection highlight of the focused editable
-   * field. Both follow the ENGINE's caret (a click parks it after the text, the
-   * arrow keys and the corpus's own `set the selStart` move it, typing and
-   * pasting insert there), so a highlight the user made with Cmd/Ctrl+A is
-   * visible and the caret no longer sits permanently at the end of the text.
+   * field, at the ENGINE's caret (see FieldLayout for where that is), and the
+   * scrolling that keeps the caret in the box.
    */
   private syncCaret(): void {
     const state = this.engine.focusedFieldEditState();
     const focus = this.engine.keyboardFocusSprite;
+    if (this.fieldScroll.channel !== focus || !state) {
+      this.nodes.get(this.fieldScroll.channel)?.fieldBox?.position.set(0, 0);
+      this.fieldScroll = { channel: state ? focus : 0, x: 0, y: 0 };
+    }
+    if (this.caretChannel !== focus) {
+      const old = this.nodes.get(this.caretChannel);
+      this.show(old?.caret, false);
+      this.show(old?.caretHilite, false);
+      this.show(old?.caretText, false);
+      if (old) old.caretKey = undefined;
+      this.caretChannel = focus;
+    }
     const ch = state ? this.engine.getChannel(focus) : undefined;
     const node = state ? this.nodes.get(focus) : undefined;
-    const group = node?.visual;
-    if (!state || !ch || !node?.textObj || !(group instanceof Container) || ch.visible !== 1) {
-      if (node?.caret) node.caret.visible = false;
-      if (node?.caretHilite) node.caretHilite.visible = false;
+    const box = node?.fieldBox;
+    if (!state || !ch || !node || !box || !node.field || ch.visible !== 1) {
+      this.show(node?.caret, false);
+      this.show(node?.caretHilite, false);
+      this.show(node?.caretText, false);
       return;
     }
-    const member = state.member;
-    const w = Math.max(1, Math.round(ch.width || node.baseW || 1));
-    const h = Math.max(1, Math.round(ch.height || node.baseH || 1));
-    // Director draws a field selection by REVERSING the field's own colours:
-    // the band is the text colour and the glyphs come back in the background
-    // colour (the system highlight is the other documented source — `hilite`
-    // docs: "on the Macintosh, the highlight color is set in the Color control
-    // panel" — and there is no per-member property for it anywhere in the
-    // corpus). For the black-on-white fields the client actually uses (chat
-    // input, login, search) that is a BLACK band with WHITE letters.
-    const hiliteBg = node.caretColor ?? 0xffffff;
-    // caretX gives the x of the text block's RIGHT edge for the field's
-    // alignment; the block's left edge is that minus its width, and a character
-    // offset inside it is the width of the run before it.
-    const blockW = node.textObj.width;
-    const blockX = caretX(alignmentName(member.alignment), w, blockW) - blockW;
-    const xAt = (i: number): number => blockX + textMemberPrefixWidth(member, state.text, i);
-    // The insertion point is one line of the field's FONT, not the height of
-    // the field box: taking `h` stretched the caret down a whole tall input
-    // (gift greeting, console compose) and made it ignore fontSize.
-    const metrics = textMemberLineMetrics(member);
-    const { h: caretH, y: caretY } = caretBox(h, metrics.lineH, metrics.glyphH, node.textObj.height);
-    const caretX0 = Math.round(xAt(state.start));
-    const hiliteW = Math.round(xAt(state.end)) - caretX0;
-    const run = state.text.slice(state.start, state.end);
-    const key = `${caretX0},${hiliteW},${caretH},${caretY}|${run}`;
+    if (node.field.source !== state.text) node.field = textMemberFieldLayout(state.member, node.field.width);
+    const layout = node.field;
+    const key = `${state.start},${state.end},${state.caret}|${state.text}`;
     if (node.caretKey !== key) {
       node.caretKey = key;
+      node.caretSince = performance.now();
+      this.needsDraw = true;
+      const measure = textMemberMeasure(state.member);
+      const w = node.baseW ?? 1;
+      const h = node.baseH ?? 1;
+      const at = fieldPoint(layout, measure, state.caret);
+      const caretH = Math.min(h, layout.glyphH);
+      // A trailing space hangs past a wrapped line; the caret stays inside.
+      const caretX = state.wrap ? Math.min(at.x, w - 1) : at.x;
+      const scroll = this.fieldScroll;
+      if (state.member.textProps?.has('boxtype')) {
+        scroll.x = scrollTo(scroll.x, caretX, 1, w);
+        scroll.y = scrollTo(scroll.y, at.y, caretH, h);
+      }
+      box.position.set(-scroll.x, -scroll.y);
       if (!node.caret) {
-        node.caret = new Graphics();
-        group.addChild(node.caret);
-      }
-      node.caret.clear();
-      // A selection hides the caret, exactly like Director's field editor.
-      if (hiliteW <= 0) node.caret.rect(caretX0, caretY, 1, caretH).fill(node.caretColor ?? 0xffffff);
-      if (hiliteW > 0 && !node.caretHilite) {
-        // The band goes UNDER the text: the selected glyphs are re-drawn on top
-        // of it in the reversed colour (both built below).
         node.caretHilite = new Graphics();
-        group.addChildAt(node.caretHilite, group.getChildIndex(node.textObj));
+        node.caretText = new Container();
+        node.caret = new Graphics();
+        box.addChildAt(node.caretHilite, 0);
+        box.addChild(node.caretText, node.caret);
       }
-      if (node.caretHilite) {
-        node.caretHilite.clear();
-        if (hiliteW > 0) node.caretHilite.rect(caretX0, caretY, hiliteW, caretH).fill(hiliteBg);
-      }
-      if (hiliteW > 0 && !node.caretText) {
-        node.caretText = new Text({
-          text: '',
-          style: {
-            fill: node.caretBg ?? 0xffffff,
-            fontFamily: node.textObj.style.fontFamily,
-            fontSize: node.textObj.style.fontSize,
-            fontWeight: node.textObj.style.fontWeight,
-            fontStyle: node.textObj.style.fontStyle,
-            align: 'left',
-          },
+      // Director draws a field selection by REVERSING the field's own colours:
+      // the band is the text colour and the glyphs come back in the background
+      // colour. For the black-on-white fields the client actually uses that is
+      // a BLACK band with WHITE letters.
+      node.caret.clear().rect(caretX, at.y, 1, caretH).fill(node.caretColor ?? 0xffffff);
+      node.caretHilite!.clear();
+      for (const old of node.caretText!.removeChildren()) old.destroy();
+      if (state.start < state.end) {
+        layout.lines.forEach((l, i) => {
+          const from = Math.max(0, state.start - l.start);
+          const to = Math.min(l.text.length, state.end - l.start);
+          if (from >= to) return;
+          const x0 = Math.round(l.x + measure(l.text.slice(0, from)));
+          const x1 = Math.round(l.x + measure(l.text.slice(0, to)));
+          node.caretHilite!.rect(x0, i * layout.lineH, x1 - x0, layout.glyphH).fill(node.caretColor ?? 0xffffff);
+          const glyphs = new Text({ text: l.text.slice(from, to), style: { ...node.fieldStyle, fill: node.caretBg ?? 0xffffff } });
+          glyphs.position.set(x0, i * layout.lineH);
+          node.caretText!.addChild(glyphs);
         });
-        group.addChild(node.caretText);
       }
-      if (node.caretText) {
-        // The run in the field's BACKGROUND colour, over the band of its text
-        // colour: white letters on a black band for the black-on-white fields
-        // this client uses, which is the Shockwave look the user reported.
-        node.caretText.text = run;
-        node.caretText.x = caretX0;
-        node.caretText.y = node.textObj.y;
-        node.caretText.visible = hiliteW > 0;
-      }
-      node.caretX = caretX0;
-      node.caretH = caretH;
-      node.caretY = caretY;
     }
-    if (node.caret) node.caret.visible = hiliteW <= 0 && caretBlinkOn(performance.now());
-    if (node.caretHilite) node.caretHilite.visible = hiliteW > 0;
+    const selecting = state.start < state.end;
+    // A selection hides the caret, exactly like Director's field editor.
+    this.show(node.caret, !selecting && caretBlinkOn(performance.now() - node.caretSince!));
+    this.show(node.caretHilite, selecting);
+    this.show(node.caretText, selecting);
+  }
+
+  /** The channel whose field last showed a caret. */
+  private caretChannel = 0;
+
+  private show(g: Container | undefined, visible: boolean): void {
+    if (!g || g.visible === visible) return;
+    g.visible = visible;
+    this.needsDraw = true;
   }
 
   private static readonly BAKE_BATCH = 8;
@@ -657,6 +779,8 @@ export class PixiStage implements StageAdapter {
   private syncChannelImages(): void {
     let processed = 0;
     const debts = imageDirtyDebts(this.nodes.values());
+    if (debts.size === 0) return;
+    this.needsDraw = true;
     for (const [channel, node] of this.nodes) {
       if (!node.imgLImage) continue;
       const img = node.imgLImage;
@@ -668,22 +792,14 @@ export class PixiStage implements StageAdapter {
       const w = Math.round(img.width);
       const h = Math.round(img.height);
       const ch = this.engine.getChannel(channel);
-      const bake = this.bakeForChannel(ch, img, w, h);
-      const tint = this.tintForChannel(ch);
-      const duotone = this.duotoneForChannel(ch);
-      const baked =
-        bake || tint || duotone
-          ? perfTimeBake(() => this.bakeImagePixels(node, img, w, h, bake, tint, this.inkKeyForChannel(ch), ch.ink ?? 0, ch.member?.palette, duotone))
-          : null;
-      const pixels = baked && baked.changed ? baked.pixels : img.ensure();
-      const finalBake = baked && baked.changed ? bake : null;
+      const { pixels, bake: finalBake } = this.displayPixels(node, img, w, h, ch);
       if (!node.visual || !(node.visual instanceof Sprite)) {
         // The node has no sprite of its own to own the texture, so free any
         // texture left over from a previous visual before replacing it (a
         // cleared image whose node was not reclaimed, e.g. a 0-sized image).
         node.imgTexture?.destroy(true);
         node.imgTexture = undefined;
-        node.imgSource = new BufferImageSource({ resource: pixels, width: w, height: h, format: 'rgba8unorm', scaleMode: 'nearest' });
+        node.imgSource = pixelSource(pixels, w, h);
         node.imgTexture = new Texture({ source: node.imgSource });
         const sprite = new Sprite(node.imgTexture);
         node.baseW = w;
@@ -697,7 +813,7 @@ export class PixiStage implements StageAdapter {
         this.refreshChannel(channel);
       } else if (!node.imgSource || node.imgSource.width !== w || node.imgSource.height !== h || node.bakeMode !== finalBake || node.imgBuffer !== pixels) {
         const oldTex = node.imgTexture;
-        node.imgSource = new BufferImageSource({ resource: pixels, width: w, height: h, format: 'rgba8unorm', scaleMode: 'nearest' });
+        node.imgSource = pixelSource(pixels, w, h);
         node.imgTexture = new Texture({ source: node.imgSource });
         node.visual.texture = node.imgTexture;
         node.bakeMode = finalBake;
@@ -739,6 +855,43 @@ export class PixiStage implements StageAdapter {
     return null;
   }
 
+  /** The pixels a live image shows on this channel: its own surface when the ink
+   *  leaves it alone, else a baked copy, and which bake (if any) that took. */
+  private displayPixels(
+    node: ChannelNode,
+    img: LImage,
+    w: number,
+    h: number,
+    ch: Channel,
+  ): { pixels: Uint8Array | Uint8ClampedArray; bake: BakeMode | null } {
+    const bake = this.bakeForChannel(ch, img, w, h);
+    const tint = this.tintForChannel(ch);
+    const duotone = this.duotoneForChannel(ch);
+    const baked =
+      bake || tint || duotone
+        ? perfTimeBake(() => this.bakeImagePixels(node, img, w, h, bake, tint, this.inkKeyForChannel(ch), ch.ink ?? 0, ch.member?.palette, duotone))
+        : null;
+    const changed = baked !== null && baked.changed;
+    let pixels: Uint8Array | Uint8ClampedArray = changed ? baked.pixels : img.ensure();
+    if (node.mask) {
+      if (!node.bakeBuf || node.bakeBuf.length !== w * h * 4) node.bakeBuf = new Uint8ClampedArray(w * h * 4);
+      pixels = maskPixels(pixels, w, h, node.mask, node.bakeBuf);
+    }
+    return { pixels, bake: changed ? bake : null };
+  }
+
+  private decodeMask(visual: ChannelVisual, palette?: number[][]): PixelMask | undefined {
+    try {
+      const { width, height, rgba } = decodeImage(visual.maskBytes!, palette);
+      const offX = (visual.maskRegX ?? 0) - (visual.regX ?? 0);
+      const offY = (visual.maskRegY ?? 0) - (visual.regY ?? 0);
+      return { width, height, rgba, offX, offY };
+    } catch (e) {
+      this.engine.warn(`bitmap decode failed (ink9 mask): ${e instanceof Error ? e.message : String(e)}`);
+      return undefined;
+    }
+  }
+
   private bakeImagePixels(
     node: ChannelNode,
     img: LImage,
@@ -759,6 +912,8 @@ export class PixiStage implements StageAdapter {
     const { palette: bakePalette, indices: bakeIndices } = bakeInputsForImage(img, palette);
     const out = bakeSurface(img.ensure(), w, h, bake, tint, inkKey, ink, 0, bakePalette, keyed, duotone, bakeIndices, node.bakeBuf);
     node.bakeBuf = out.pixels;
+    // Only for the default white key: that is the background glass was mixed with.
+    if (ink === 36 && inkKey == null && tint === null && !duotone && img.restoreGlass(out.pixels)) out.changed = true;
     return out;
   }
 
@@ -882,17 +1037,12 @@ export class PixiStage implements StageAdapter {
     const w = img.width;
     const h = img.height;
     if (!img.dirty) return;
+    this.needsDraw = true;
     const buf = img.ensure();
     if (!this.stageTexture || this.stageImg !== img || this.stageSprite?.width !== w || this.stageSprite?.height !== h || this.stageBuf !== buf) {
       this.stageImg = img;
       this.stageBuf = buf;
-      const source = new BufferImageSource({
-        resource: buf,
-        width: w,
-        height: h,
-        format: 'rgba8unorm',
-        scaleMode: 'nearest',
-      });
+      const source = pixelSource(buf, w, h);
       // Destroy the old texture before replacing it; stageSprite.destroy() with
       // no options does not free the texture source.
       const oldStageTex = this.stageTexture;
@@ -927,12 +1077,14 @@ export class PixiStage implements StageAdapter {
   }
 
   setBackground(color: number): void {
+    this.needsDraw = true;
     if (this.app?.renderer) this.app.renderer.background.color = color;
     this.background?.clear().rect(0, 0, this.engine.stageWidth, this.engine.stageHeight).fill(color);
   }
 
   resize(width: number, height: number): void {
     if (!this.app?.renderer) return;
+    this.needsDraw = true;
     this.app.renderer.resize(width, height);
     this.app.stage.hitArea = this.app.screen;
     this.background?.clear().rect(0, 0, width, height).fill(this.engine.stageBackground);
@@ -949,6 +1101,7 @@ export class PixiStage implements StageAdapter {
       this._blendFilterChannels.delete(channel);
       return;
     }
+    this.needsDraw = true;
     if (!node) {
       node = { container: new Container(), visual: null, regX: 0, regY: 0 };
       this.layer.addChild(node.container);
@@ -980,19 +1133,19 @@ export class PixiStage implements StageAdapter {
     // It is destroyed in each branch below if reuse is not possible.
     node.bakeMode = undefined;
     node.bakeBuf = undefined;
+    node.mask = undefined;
     node.baseW = undefined;
     node.baseH = undefined;
     node.hitW = undefined;
     node.hitH = undefined;
     node.shape = undefined;
-    node.textObj = undefined;
+    node.field = undefined;
+    node.fieldBox = undefined;
+    node.fieldStyle = undefined;
     node.caret = undefined;
     node.caretHilite = undefined;
     node.caretText = undefined;
     node.caretKey = undefined;
-    node.caretX = undefined;
-    node.caretY = undefined;
-    node.caretH = undefined;
      if (node.bgFill) {
        node.bgFill.destroy({ context: true, texture: true, textureSource: true });
        node.bgFill = undefined;
@@ -1028,31 +1181,35 @@ export class PixiStage implements StageAdapter {
       if (bg) {
         group.addChild(new Graphics().rect(0, 0, w, h).fill(bg));
       }
-      const align =
-        visual.alignment === 'center' || visual.alignment === 'right' || visual.alignment === 'justify'
-          ? visual.alignment
-          : 'left';
-      const weight = visual.fontWeight === '700' || visual.fontWeight === 'bold' ? '700' : '400';
-      const text = new Text({
-        text: visual.text ?? '',
-        style: {
-          fill: visual.color ?? 0xffffff,
-          fontFamily: `${visual.fontFamily ?? 'Arial'}, Arial, sans-serif`,
-          fontWeight: weight,
-          fontStyle: visual.fontStyle === 'italic' ? 'italic' : 'normal',
-          fontSize: size,
-          align,
-          wordWrap: visual.wordWrap === true,
-          wordWrapWidth: w,
-        },
+      const style: TextStyleOptions = {
+        fill: visual.color ?? 0xffffff,
+        fontFamily: `${visual.fontFamily ?? 'Arial'}, Arial, sans-serif`,
+        fontWeight: visual.fontWeight === '700' || visual.fontWeight === 'bold' ? '700' : '400',
+        fontStyle: visual.fontStyle === 'italic' ? 'italic' : 'normal',
+        fontSize: size,
+      };
+      const member = this.engine.getChannel(channel).member!;
+      const layout = textMemberFieldLayout(member, w);
+      const box = new Container();
+      layout.lines.forEach((l, i) => {
+        if (!l.text.trim()) return;
+        const line = new Text({ text: l.text, style });
+        line.position.set(l.x, i * layout.lineH);
+        box.addChild(line);
       });
-      group.addChild(text);
+      if (this.fieldScroll.channel === channel) box.position.set(-this.fieldScroll.x, -this.fieldScroll.y);
+      group.addChild(box);
+      if (visual.border) {
+        group.addChild(new Graphics().rect(0, 0, w, h).stroke({ width: visual.border, color: 0x000000, alignment: 1 }));
+      }
       if (visual.clipToBox) {
         const clip = new Graphics().rect(0, 0, w, h).fill(0xffffff);
         group.addChild(clip);
         group.mask = clip;
       }
-      node.textObj = text;
+      node.field = layout;
+      node.fieldBox = box;
+      node.fieldStyle = style;
       node.caretColor = visual.color ?? 0xffffff;
       // The colour the selected glyphs come back in (see syncCaret): the
       // member's own background, white when it has none — Director's field
@@ -1072,12 +1229,8 @@ export class PixiStage implements StageAdapter {
       const w = Math.round(img.width);
       const h = Math.round(img.height);
       const ch = this.engine.getChannel(channel);
-      const bake = this.bakeForChannel(ch, img, w, h);
-      const tint = this.tintForChannel(ch);
-      const duotone = this.duotoneForChannel(ch);
-      const baked = bake || tint || duotone ? this.bakeImagePixels(node, img, w, h, bake, tint, this.inkKeyForChannel(ch), ch.ink ?? 0, ch.member?.palette, duotone) : null;
-      const pixels = baked && baked.changed ? baked.pixels : img.ensure();
-      const finalBake = baked && baked.changed ? bake : null;
+      if (visual.maskBytes) node.mask = this.decodeMask(visual, ch.member?.palette);
+      const { pixels, bake: finalBake } = this.displayPixels(node, img, w, h, ch);
       // Reuse the existing texture when the same image, size, and
       // bake/tint/duotone parameters are in play — avoids allocating a new
       // Texture + BufferImageSource for a static landscape on every rebuild.
@@ -1099,7 +1252,7 @@ export class PixiStage implements StageAdapter {
           oldImgSource.update();
          } else {
            oldImgTexture?.destroy(true);
-           node.imgSource = new BufferImageSource({ resource: pixels, width: w, height: h, format: 'rgba8unorm', scaleMode: 'nearest' });
+           node.imgSource = pixelSource(pixels, w, h);
            node.imgTexture = new Texture({ source: node.imgSource });
            const sprite = new Sprite(node.imgTexture);
            node.baseW = w;
@@ -1151,7 +1304,7 @@ export class PixiStage implements StageAdapter {
           rgba = null;
         }
         if (!rgba || width < 1 || height < 1) {
-          node.imgSource = new BufferImageSource({ resource: new Uint8Array(4), width: 1, height: 1, format: 'rgba8unorm', scaleMode: 'nearest' });
+          node.imgSource = pixelSource(new Uint8Array(4), 1, 1);
           node.imgTexture = new Texture({ source: node.imgSource });
           const sprite = new Sprite(node.imgTexture);
           node.baseW = Math.max(1, width);
@@ -1159,7 +1312,7 @@ export class PixiStage implements StageAdapter {
           node.visual = sprite;
           node.container.addChild(sprite);
         } else {
-          node.imgSource = new BufferImageSource({ resource: rgba, width, height, format: 'rgba8unorm', scaleMode: 'nearest' });
+          node.imgSource = pixelSource(rgba, width, height);
           node.imgTexture = new Texture({ source: node.imgSource });
           const sprite = new Sprite(node.imgTexture);
           node.baseW = width;
@@ -1207,7 +1360,7 @@ export class PixiStage implements StageAdapter {
             rgba = null;
           }
           if (!rgba || width < 1 || height < 1) {
-            node.imgSource = new BufferImageSource({ resource: new Uint8Array(4), width: 1, height: 1, format: 'rgba8unorm', scaleMode: 'nearest' });
+            node.imgSource = pixelSource(new Uint8Array(4), 1, 1);
             node.imgTexture = new Texture({ source: node.imgSource });
             const sprite = new Sprite(node.imgTexture);
             node.baseW = Math.max(1, width);
@@ -1215,7 +1368,7 @@ export class PixiStage implements StageAdapter {
             node.visual = sprite;
             node.container.addChild(sprite);
           } else {
-            node.imgSource = new BufferImageSource({ resource: rgba, width, height, format: 'rgba8unorm', scaleMode: 'nearest' });
+            node.imgSource = pixelSource(rgba, width, height);
             node.imgTexture = new Texture({ source: node.imgSource });
             const sprite = new Sprite(node.imgTexture);
             node.baseW = width;
@@ -1249,9 +1402,22 @@ export class PixiStage implements StageAdapter {
      this.refreshChannel(channel);
    }
 
+  /** Palette tables are never edited in place, only replaced. */
+  private static paletteKeys = new WeakMap<number[][], string>();
+  /** Table contents -> short name, so equal tables share one and the cache keys
+   *  built from it stay small (spelled out, a table is about 2.5 KB of text). */
+  private static paletteNames = new Map<string, string>();
+
   private static paletteKey(palette: number[][] | undefined): string {
     if (!palette || palette.length === 0) return 'none';
-    return 'pal:' + palette.length + ':' + palette.map((p) => p.join(',')).join(';');
+    let key = PixiStage.paletteKeys.get(palette);
+    if (key === undefined) {
+      const text = palette.map((p) => p.join(',')).join(';');
+      key = PixiStage.paletteNames.get(text);
+      if (key === undefined) PixiStage.paletteNames.set(text, (key = 'p' + PixiStage.paletteNames.size));
+      PixiStage.paletteKeys.set(palette, key);
+    }
+    return key;
   }
 
   private static remapPixels(
@@ -1301,8 +1467,10 @@ export class PixiStage implements StageAdapter {
     }
     let entry = byBake.get(key);
     if (!entry) {
-      while (this.freeBlobs.length >= PixiStage.BLOB_CACHE_CAP) {
-        this.dropBlob(this.freeBlobs.shift()!);
+      for (const oldest of this.freeBlobs) {
+        if (this.freeBlobs.size < PixiStage.BLOB_CACHE_CAP) break;
+        this.freeBlobs.delete(oldest);
+        this.dropBlob(oldest);
       }
       let width = 0;
       let height = 0;
@@ -1311,7 +1479,7 @@ export class PixiStage implements StageAdapter {
         const dec = decodeImage(bytes, palette);
         width = dec.width;
         height = dec.height;
-        rgba = new Uint8Array(dec.rgba);
+        rgba = dec.rgba;
         if (remap) PixiStage.remapPixels(rgba, dec.indices, palette, remap);
         if (bake && width > 0 && height > 0) bakeEdgeBackground(rgba, width, height, bake, palette, dec.indices, inkKey);
       } catch (e) {
@@ -1321,19 +1489,19 @@ export class PixiStage implements StageAdapter {
       let texture: Texture;
       if (!rgba || width < 1 || height < 1) {
         texture = new Texture({
-          source: new BufferImageSource({ resource: new Uint8Array(4), width: 1, height: 1, format: 'rgba8unorm', scaleMode: 'nearest' }),
+          source: pixelSource(new Uint8Array(4), 1, 1),
         });
         width = Math.max(1, width);
         height = Math.max(1, height);
       } else {
         texture = new Texture({
-          source: new BufferImageSource({ resource: rgba, width, height, format: 'rgba8unorm', scaleMode: 'nearest' }),
+          source: pixelSource(rgba, width, height),
         });
       }
       entry = { bytes, bake, key, refs: 0, width, height, texture, rgba };
       byBake.set(key, entry);
     } else {
-      this.unfreeBlob(entry);
+      this.freeBlobs.delete(entry);
     }
     entry.refs++;
     return entry;
@@ -1342,13 +1510,7 @@ export class PixiStage implements StageAdapter {
   private releaseBlob(entry: BlobEntry | undefined): void {
     if (!entry) return;
     entry.refs--;
-    if (entry.refs > 0) return;
-    if (!this.freeBlobs.includes(entry)) this.freeBlobs.push(entry);
-  }
-
-  private unfreeBlob(entry: BlobEntry): void {
-    const i = this.freeBlobs.indexOf(entry);
-    if (i >= 0) this.freeBlobs.splice(i, 1);
+    if (entry.refs === 0) this.freeBlobs.add(entry);
   }
 
   private dropBlob(entry: BlobEntry): void {
@@ -1407,6 +1569,7 @@ export class PixiStage implements StageAdapter {
     const ch = this.engine.getChannel(channel);
     if (!node) return;
     const visible = ch.visible === 1 && node.visual !== null;
+    if (node.container.visible !== visible) this.needsDraw = true;
     node.container.visible = visible;
     if (!node.visual) return;
     node.visual.visible = ch.visible === 1;
@@ -1420,6 +1583,25 @@ export class PixiStage implements StageAdapter {
       this.drawShape(node.visual, node.shape, ch.colorSet ? ch.color : (node.shape.color ?? 0xffffff));
     }
     this.applyTransform(channel);
+    if (this.drawnStateChanged(node)) this.needsDraw = true;
+  }
+
+  /** Whether `refreshChannel` left the sprite looking different. The movie
+   *  rewrites sprite properties every frame, mostly with the values they had. */
+  private drawnStateChanged(node: ChannelNode): boolean {
+    const v = node.visual!;
+    const state = [
+      v.x, v.y, v.pivot.x, v.pivot.y, v.scale.x, v.scale.y, v.rotation, v.skew.x,
+      v.alpha, node.container.zIndex, v.visible, v.blendMode,
+    ];
+    const last = node.drawnState;
+    node.drawnState = state;
+    // Shapes and background fills are rebuilt by every refresh.
+    if (!last || node.shape || node.bgFill || node.hadBgFill) {
+      node.hadBgFill = !!node.bgFill;
+      return true;
+    }
+    return state.some((x, i) => x !== last[i]);
   }
 
   private pointer(type: 'mouseDown' | 'mouseUp' | 'mouseMove', x: number, y: number): void {
@@ -1517,7 +1699,8 @@ export class PixiStage implements StageAdapter {
       }
       node.caret?.destroy({ context: true, texture: true, textureSource: true });
       node.caret = undefined;
-      node.textObj = undefined;
+      node.field = undefined;
+      node.fieldBox = undefined;
       node.container.removeChildren();
     }
     // Drop all cached blob textures (GPU-side) and free the entries.
@@ -1526,7 +1709,7 @@ export class PixiStage implements StageAdapter {
       entry.rgba = null;
       entry.bytes = new Uint8Array(0);
     }
-    this.freeBlobs.length = 0;
+    this.freeBlobs.clear();
     this.blobCache.clear();
     // Destroy the stage texture.
     if (this.stageTexture) {
@@ -1551,28 +1734,33 @@ export class PixiStage implements StageAdapter {
     return this.hitTest(Math.trunc(x), Math.trunc(y));
   }
 
-  /** `StageAdapter.caretIndexAt` — the character offset of an editable field a
-   *  stage point falls on (click-to-position and drag-select). Measured in the
-   *  SAME local space the caret geometry uses (`syncCaret`): the sprite's box
-   *  sits at (locH - regX, locV - regY) and the text block starts at the
-   *  alignment offset inside it. `y` is ignored — the live text is a single
-   *  unbroken block, and every editable field in the corpus is one line
-   *  (`#wordWrap: 0`), so a multi-line wrap would only be approximate. */
+  /** `StageAdapter.caretIndexAt`: the character offset of an editable field a
+   *  stage point falls on, scrolled as the field is. */
   caretIndexAt(channel: number, x: number, y: number): number | null {
     const node = this.nodes.get(channel);
     const ch = this.engine.getChannel(channel);
-    const member = ch.member;
-    if (!node?.textObj || !member || member.kind !== 'text') return null;
-    const { tx } = this.inverseTransformPoint(ch, x, y);
-    const w = Math.max(1, Math.round(ch.width || node.baseW || 1));
-    const blockW = node.textObj.width;
-    const blockX = caretX(alignmentName(member.alignment), w, blockW) - blockW;
-    const localX = tx - (ch.locH - node.regX) - blockX;
-    return textMemberCaretAt(member, member.text ?? '', localX);
+    if (!node?.field || !node.fieldBox || ch.member?.kind !== 'text') return null;
+    const { tx, ty } = this.inverseTransformPoint(ch, x, y);
+    const at = node.fieldBox.position;
+    return fieldIndexAt(
+      node.field,
+      textMemberMeasure(ch.member),
+      tx - (ch.locH - node.regX) - at.x,
+      ty - (ch.locV - node.regY) - at.y,
+    );
+  }
+
+  /** `StageAdapter.caretMove`: one line up or down, or to an end of the line. */
+  caretMove(channel: number, index: number, to: 'up' | 'down' | 'home' | 'end'): number | null {
+    const node = this.nodes.get(channel);
+    const member = this.engine.getChannel(channel).member;
+    if (!node?.field || member?.kind !== 'text') return null;
+    const layout = node.field.source === (member.text ?? '') ? node.field : textMemberFieldLayout(member, node.field.width);
+    return fieldMove(layout, textMemberMeasure(member), index, to);
   }
 
   private hitTest(x: number, y: number, opts?: { onlyScripted?: boolean }): number {
-    const hits: { channel: number; z: number; node: ChannelNode; w: number; h: number }[] = [];
+    const hits: { channel: number; z: number; node: ChannelNode; at: { px: number; py: number }; sw: number; sh: number }[] = [];
     for (const [channel, node] of this.nodes) {
       const ch = this.engine.getChannel(channel);
       if (!node.container.visible || ch.visible !== 1 || !node.visual) continue;
@@ -1581,22 +1769,17 @@ export class PixiStage implements StageAdapter {
       const h = node.hitH ?? node.visual.height;
       const left = ch.locH - node.regX;
       const top = ch.locV - node.regY;
-      const { tx, ty } = this.inverseTransformPoint(ch, x, y);
-      if (tx < left || tx > left + w || ty < top || ty > top + h) continue;
-      hits.push({ channel, z: ch.locZ, node, w, h });
+      const sw = node.imgSource?.width ?? node.hitBufW ?? w;
+      const sh = node.imgSource?.height ?? node.hitBufH ?? h;
+      const at = spritePixelAt(ch, left, top, w, h, sw, sh, x, y);
+      if (at) hits.push({ channel, z: ch.locZ, node, at, sw, sh });
     }
     let scriptedFallback = 0;
+    let unscripted = 0;
     hits.sort((a, b) => (b.z - a.z) || (b.channel - a.channel));
     for (const hit of hits) {
       const ch = this.engine.getChannel(hit.channel);
       if (scriptedFallback === 0 && ch.isPointerTarget(true)) scriptedFallback = hit.channel;
-      const left = ch.locH - hit.node.regX;
-      const top = ch.locV - hit.node.regY;
-      const sw = hit.node.imgSource?.width ?? hit.node.hitBufW ?? hit.w;
-      const sh = hit.node.imgSource?.height ?? hit.node.hitBufH ?? hit.h;
-      const { tx, ty } = this.inverseTransformPoint(ch, x, y);
-      const px = Math.round((tx - left) * (sw / Math.max(1, hit.w)));
-      const py = Math.round((ty - top) * (sh / Math.max(1, hit.h)));
       // The sprite owns the click by its DISPLAYED pixels only for the inks that
       // can key pixels away, or when its own artwork carries alpha (see
       // spritePixelHitTest): the chair that carries a sitter no longer eats the
@@ -1604,7 +1787,14 @@ export class PixiStage implements StageAdapter {
       // keeps its rectangle. Everything else keeps Director's rectangle rule.
       const srcImg = hit.node.imgLImage ?? ch.member?.image;
       const alphaArt = (srcImg?.depth ?? 0) >= 32;
-      if (spritePixelHitTest(ch.ink ?? 0, hit.node.imgBuffer, sw, sh, px, py, alphaArt)) return hit.channel;
+      const { mirrored } = directorTransformFlip(ch.rotation || 0, ch.skew || 0, ch.flipH);
+      if (spritePixelHitTest(ch.ink ?? 0, hit.node.imgBuffer, hit.sw, hit.sh, hit.at.px, hit.at.py, alphaArt, mirrored)) {
+        // Mouse events belong to the front-most sprite that HAS a script; one
+        // without does not block it. Every private room lies under such a sprite
+        // (`room_dimmer_image`, the whole stage).
+        if (ch.isPointerTarget(true)) return hit.channel;
+        unscripted ||= hit.channel;
+      }
     }
     // NOTHING renders at the point (every candidate's pixel there is transparent,
     // or the pixel could not be sampled). A scripted sprite still owns it by its
@@ -1615,7 +1805,7 @@ export class PixiStage implements StageAdapter {
     // receive the event so `validateEvent` can hide it and re-dispatch below.
     // A sprite with no script does NOT get this: a transparent hole in plain
     // scenery stays click-through to the stage (0).
-    return scriptedFallback;
+    return unscripted || scriptedFallback;
   }
 
   private inverseTransformPoint(ch: Channel, x: number, y: number): { tx: number; ty: number } {

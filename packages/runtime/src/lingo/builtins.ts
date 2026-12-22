@@ -11,6 +11,8 @@ import {
 const SYSTEM_PALETTE: number[][] = [[255, 255, 255]];
 
 export interface BuiltinBackend {
+  /** What `cursor()` last asked for. */
+  movieCursor: LVal;
   log(msg: string): void;
   warn(msg: string): void;
   getMember(number: number, castLibNumber?: number): LMemberRef | null;
@@ -46,6 +48,7 @@ export interface BuiltinBackend {
   /** The browser idiom `getURL("javascript:...")` — run the code on the page. */
   runPageJavaScript(code: string): void;
   netGetNetText(url: string): number;
+  netPostNetText(url: string, data: LVal): number;
   getStreamStatus(id: number): LVal;
   importFileInto(member: LVal, url: string): number;
   netDone(id: number | undefined): number;
@@ -71,7 +74,6 @@ export interface BuiltinBackend {
   rolloverSprite?(n: number): boolean;
   setRollover(n: number): void;
   paletteColor(index: number): LColor;
-  adoptImagePalette(ref: LMemberRef): void;
   setPuppet(channel: number, flag: number): void;
   setFrameTempo(n: number): void;
   timeout(name: string): LObject;
@@ -80,6 +82,14 @@ export interface BuiltinBackend {
   externalParamCount(): number;
   externalParamName(n: number): LVal;
 }
+
+/** The types `ilk(object, type)` accepts besides the object's own (the reference's table). */
+const ILK_WIDER: Record<string, string[] | undefined> = {
+  list: ['proplist', 'rect', 'point'],
+  linearlist: ['list'],
+  number: ['integer', 'float'],
+  object: ['instance', 'member', 'script', 'castlib', 'sprite', 'window', 'image'],
+};
 
 export type BuiltinFn = (b: BuiltinBackend, args: LVal[], interp: Interpreter) => LVal;
 
@@ -188,7 +198,12 @@ export function createBuiltinTable(): Map<string, BuiltinFn> {
   };
 
   set(['abs'], (b, a) => Math.abs(numArgs(a, 0)));
-  set(['sqrt'], (b, a, interp) => interp.markFloatValue(Math.sqrt(numArgs(a, 0))));
+  // "This number is either a floating-point number or an integer rounded to the
+  // nearest integer": sqrt(3) is 2, sqrt(3.0) is 1.7321. Negative values give 0.
+  set(['sqrt'], (b, a, interp) => {
+    const root = Math.sqrt(Math.max(0, numArgs(a, 0)));
+    return typeof a[0] === 'number' && !interp.isFloatValue(a[0]) ? Math.round(root) : interp.markFloatValue(root);
+  });
   set(['sqr'], (b, a) => numArgs(a, 0) * numArgs(a, 0));
   set(['power'], (b, a, interp) => {
     const out = Math.pow(numArgs(a, 0), numArgs(a, 1));
@@ -230,6 +245,31 @@ export function createBuiltinTable(): Map<string, BuiltinFn> {
     const out = Math.max(...nums);
     return vals.some((v) => interp.isFloatValue(v)) ? interp.markFloatValue(out) : out;
   });
+  // The big-number functions behind Login_Handler_Class's key exchange; a big
+  // number travels between them as hex text. The handler reads its secret with
+  // base 0, which only has to be a number the client knows, so it is read as hex.
+  const big = (v: LVal): bigint => {
+    const hex = toLingoString(v ?? '').replace(/[^0-9a-f]/gi, '');
+    return hex ? BigInt('0x' + hex) : 0n;
+  };
+  const hexOf = (n: bigint): string => n.toString(16).toUpperCase();
+  set(['BigInt_str2bigInt'], (b, a) => {
+    const base = numArgs(a, 1);
+    if (base !== 10) return hexOf(big(a[0]));
+    return hexOf(BigInt(toLingoString(a[0] ?? '').replace(/\D/g, '') || '0'));
+  });
+  set(['BigInt_powMod'], (b, a) => {
+    const m = big(a[2]);
+    if (m === 0n) return '0';
+    let r = 1n % m;
+    let sq = big(a[0]) % m;
+    for (let x = big(a[1]); x > 0n; x >>= 1n) {
+      if (x & 1n) r = (r * sq) % m;
+      sq = (sq * sq) % m;
+    }
+    return hexOf(r);
+  });
+  set(['BigInt_bigInt2str'], (b, a) => big(a[0]).toString(numArgs(a, 1) || 16).toUpperCase());
   set(['bitAnd'], (b, a) => Math.round(numArgs(a, 0)) & Math.round(numArgs(a, 1)));
   set(['bitOr'], (b, a) => Math.round(numArgs(a, 0)) | Math.round(numArgs(a, 1)));
   set(['bitXor'], (b, a) => Math.round(numArgs(a, 0)) ^ Math.round(numArgs(a, 1)));
@@ -241,10 +281,17 @@ export function createBuiltinTable(): Map<string, BuiltinFn> {
   // Select Arrow's `-8 * sin(float(pAnimCntr) / 10)` bob was 0.39px instead of 8px.
   set(['sin'], (b, a) => Math.sin(numArgs(a, 0)));
   set(['cos'], (b, a) => Math.cos(numArgs(a, 0)));
+  set(['tan'], (b, a) => Math.tan(numArgs(a, 0)));
+  set(['atan'], (b, a) => Math.atan(numArgs(a, 0)));
+  set(['exp'], (b, a, interp) => interp.markFloatValue(Math.exp(numArgs(a, 0))));
+  set(['log'], (b, a, interp) => interp.markFloatValue(Math.log(numArgs(a, 0))));
 
   set(['updatestage'], () => VOID);
   set(['beep'], () => VOID);
-  set(['cursor'], () => VOID);
+  set(['cursor'], (b, a) => {
+    b.movieCursor = a.length > 1 ? new LList([a[0], a[1]]) : a[0] ?? 0;
+    return VOID;
+  });
   set(['dontpassevent'], () => VOID);
   set(['starttimer'], (b) => {
     b.resetTimer();
@@ -336,7 +383,36 @@ export function createBuiltinTable(): Map<string, BuiltinFn> {
     if (typeof v === 'string') return new LSymbol(v);
     return VOID;
   });
+  // List functions the table has no version of its own for: `getProp(list, #x)`
+  // is the same call as `list.getProp(#x)`.
+  for (const name of ['getOne', 'getPos', 'findPos', 'getLast', 'getProp', 'deleteOne', 'sort']) {
+    if (!t.has(name.toLowerCase())) {
+      set([name], (b, a, interp) =>
+        a[0] instanceof LList || a[0] instanceof LPropList ? interp.dispatchMethod(a[0], name, a.slice(1)) : VOID);
+    }
+  }
+  set(['inflate'], (b, a) => {
+    const r = rectArg(a[0]);
+    const [w, h] = [numArgs(a, 1), numArgs(a, 2)];
+    return r ? new LRect(r.left - w, r.top - h, r.right + w, r.bottom + h) : VOID;
+  });
+  set(['map'], (b, a) => {
+    const from = rectArg(a[1]);
+    const to = rectArg(a[2]);
+    if (!from || !to) return VOID;
+    const sx = from.right === from.left ? 0 : (to.right - to.left) / (from.right - from.left);
+    const sy = from.bottom === from.top ? 0 : (to.bottom - to.top) / (from.bottom - from.top);
+    const x = (v: number): number => Math.round(to.left + (v - from.left) * sx);
+    const y = (v: number): number => Math.round(to.top + (v - from.top) * sy);
+    if (a[0] instanceof LPoint) return new LPoint(x(a[0].locH), y(a[0].locV));
+    const r = rectArg(a[0]);
+    return r ? new LRect(x(r.left), y(r.top), x(r.right), y(r.bottom)) : VOID;
+  });
   set(['offset'], (b, a) => {
+    if (a[0] instanceof LRect) {
+      const [dx, dy] = [numArgs(a, 1), numArgs(a, 2)];
+      return new LRect(a[0].left + dx, a[0].top + dy, a[0].right + dx, a[0].bottom + dy);
+    }
     const needle = toLingoString(a[0]);
     const haystack = toLingoString(a[1]);
     const i = haystack.indexOf(needle);
@@ -351,7 +427,9 @@ export function createBuiltinTable(): Map<string, BuiltinFn> {
   set(['ilk'], (b, a) => {
     const sym = ilkOf(a[0]);
     if (a[1] instanceof LSymbol) {
-      return sym.name.toLowerCase() === a[1].name.toLowerCase() ? 1 : 0;
+      const is = sym.name.toLowerCase();
+      const want = a[1].name.toLowerCase();
+      return is === want || ILK_WIDER[want]?.includes(is) ? 1 : 0;
     }
     return sym;
   });
@@ -380,7 +458,7 @@ export function createBuiltinTable(): Map<string, BuiltinFn> {
     }
     if (a[3] !== undefined) {
       img.paletteRef = a[3];
-      if (a[3] instanceof LMemberRefClass) b.adoptImagePalette(a[3]);
+      img.takesSlots = true;
       const table = b.resolvePaletteTable(a[3]);
       if (table) img.palette = table;
     }
@@ -577,7 +655,10 @@ export function createBuiltinTable(): Map<string, BuiltinFn> {
     b.setPref(toLingoString(a[0] ?? ''), '');
     return VOID;
   });
-  set(['pass'], () => VOID);
+  set(['pass'], (b) => {
+    (b as unknown as { _passed: boolean })._passed = true;
+    return VOID;
+  });
   set(['stopEvent'], (b) => {
     (b as unknown as { _stopEventPending: boolean })._stopEventPending = true;
     return VOID;
@@ -649,6 +730,7 @@ export function createBuiltinTable(): Map<string, BuiltinFn> {
   });
 
   set(['getNetText'], (b, a) => b.netGetNetText(toLingoString(a[0])));
+  set(['postNetText'], (b, a) => b.netPostNetText(toLingoString(a[0]), a[1] ?? VOID));
   set(['netDone'], (b, a) => b.netDone(typeof a[0] === 'number' ? a[0] : undefined));
   set(['getStreamStatus'], (b, a) => b.getStreamStatus(typeof a[0] === 'number' ? a[0] : 0));
   set(['netError'], (b, a) => b.netError(typeof a[0] === 'number' ? a[0] : undefined));
@@ -911,7 +993,7 @@ export function createBuiltinTable(): Map<string, BuiltinFn> {
   // so a timer that never resets turns the gate into "always open" and the same
   // held key re-fires every frame.
   set(
-    ['noop', 'setCallback', 'updateStage', 'unloadCast', 'loadCast', 'stopTimer', 'cursor', 'setCursor', 'pauseUpdate', 'nothing', 'beep', 'delay', 'alert', 'quit', 'halt', 'restart'],
+    ['noop', 'setCallback', 'updateStage', 'unloadCast', 'loadCast', 'stopTimer', 'setCursor', 'pauseUpdate', 'nothing', 'beep', 'delay', 'alert', 'quit', 'halt', 'restart'],
     () => VOID,
   );
 

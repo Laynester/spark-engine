@@ -730,13 +730,18 @@ test('ink -> blend mode mapping (add pin 33 is additive, per user report)', () =
   // 38 (Subtract) keeps its registered wrap-subtract shader, but its only user
   // is the X-Ray Divider, whose ink-6 layer covers it: see the hc_rntgn test.
   assert.equal(blendModeForInk(38), PASS_THROUGH_BLEND_MODE);
-  // 37/40 -> GL MAX but registered with the destination ALPHA preserved.
+  // 37 -> GL MAX but registered with the destination ALPHA preserved.
   // Pixi's own min/max are [ONE, ONE, ONE, ONE, MIN, MIN], so they took the
   // min/max of alpha too and a sprite's transparent pixels drove the room's
   // alpha to 0 over the whole sprite quad. (39, the other MIN ink, is the X-Ray
   // Divider's covered under-layer and passes through — see below.)
   assert.equal(blendModeForInk(37), LIGHTEST_BLEND_MODE); // lightest
-  assert.equal(blendModeForInk(40), LIGHTEST_BLEND_MODE); // lightest
+  // 40 (Lighten) only reacts to the sprite's colours: "Neither ink has any
+  // effect on a sprite until you change the foreground or background color"
+  // (adobe_director_11.5.txt, "About Darken and Lighten inks"). Its one user,
+  // the Greek trophy's shading layer (props `"b":[#ink: 40, #blend: 35]`), is
+  // mostly BLACK art, which a MAX against the room erased completely.
+  assert.equal(blendModeForInk(40), 'normal');
   assert.equal(blendModeForInk(39), PASS_THROUGH_BLEND_MODE);
   assert.equal(blendModeForInk(0), 'normal');
   assert.equal(blendModeForInk(8), 'normal'); // matte: baked alpha, normal composite

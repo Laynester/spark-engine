@@ -46,7 +46,8 @@ export class Member {
   regY = 0;
   text?: string;
   raw?: Uint8Array;
-  palette?: number[][];
+  private _palette?: number[][];
+  private _paletteSource?: () => number[][] | undefined;
   paletteTarget?: number[][];
   script?: Script;
   fileName?: string;
@@ -109,6 +110,26 @@ export class Member {
     public kind: MemberKind,
   ) {}
 
+  /** The member's own colour table. Most members of a loaded cast are never
+   *  drawn, so a table that comes from a file is read when first asked for. */
+  get palette(): number[][] | undefined {
+    if (this._paletteSource) {
+      const read = this._paletteSource;
+      this._paletteSource = undefined;
+      this._palette = read();
+    }
+    return this._palette;
+  }
+
+  set palette(table: number[][] | undefined) {
+    this._paletteSource = undefined;
+    this._palette = table;
+  }
+
+  setPaletteSource(read: () => number[][] | undefined): void {
+    this._paletteSource = read;
+  }
+
   get width(): number {
     if (this.kind === 'text' && this.rect) return this.rect.width;
     if ((this.kind === 'bitmap' || this.kind === 'filmloop') && this.raw) {
@@ -164,12 +185,23 @@ export function normalizeTextLines(content: string): string {
   return content.replace(/\r\n/g, '\n').replace(/\n/g, '\r');
 }
 
+const colourEntries = new Map<number, number[]>();
+
+/** One [r, g, b] per colour for all tables (nothing edits a table in place): a
+ *  room's art brings some 400 tables, 100,000 entries, of mostly the same colours. */
+function colourEntry(r: number, g: number, b: number): number[] {
+  const key = (r * 1000 + g) * 1000 + b;
+  let entry = colourEntries.get(key);
+  if (entry === undefined) colourEntries.set(key, (entry = [r, g, b]));
+  return entry;
+}
+
 export function parsePalette(content: string): number[][] {
   const lines = content.split(/\r?\n/);
   const colors: number[][] = [];
   for (const line of lines) {
     const m = /^\s*(\d{1,3})\s+(\d{1,3})\s+(\d{1,3})\s*$/.exec(line);
-    if (m) colors.push([parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10)]);
+    if (m) colors.push(colourEntry(parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10)));
   }
   return colors;
 }
@@ -184,7 +216,7 @@ export function parsePaletteBytes(bytes: Uint8Array): number[][] {
     for (let i = 0; i < count; i++) {
       const o = 6 + i * 3;
       if (o + 2 >= bytes.length) break;
-      colors.push([bytes[o], bytes[o + 1], bytes[o + 2]]);
+      colors.push(colourEntry(bytes[o], bytes[o + 1], bytes[o + 2]));
     }
     return colors;
   }

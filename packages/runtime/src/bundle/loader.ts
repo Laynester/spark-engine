@@ -1,7 +1,6 @@
 import { inflateSync, unzipSync } from 'fflate';
 import type { BundleManifest, CastManifest } from './types.js';
 
-const SPARK_MAGIC = 'SPK1';
 const textDecoder = new TextDecoder();
 
 function isSparkBytes(bytes: Uint8Array): boolean {
@@ -87,11 +86,88 @@ export async function createBundleFromBytesAsync(bytes: Uint8Array): Promise<Bun
     }
   }
   return createBundleFromBytes(bytes);
-}export class BundleLoader {
+}
+
+type ProgressListener = (soFar: number, total: number) => void;
+
+interface Flight {
+  bytes: Promise<Uint8Array | null>;
+  listeners: Set<ProgressListener>;
+}
+
+export class BundleLoader {
   private bundles = new Map<string, BundleData>();
   private files = new Map<string, Uint8Array>();
 
+  /** Bundles fetched before the movie asked for them, by `aheadKey`. */
+  private ahead = new Map<string, Flight>();
+  /** Casts being loaded right now, by `aheadKey`. */
+  private loading = new Map<string, Promise<CastManifest | null>>();
+  /** Bundles worth having once the movie has everything it asked for. */
+  private idleQueue: { name: string; urlHint: string }[] = [];
+  /** Goes up whenever bytes of any bundle arrive. */
+  activity = 0;
+  private aheadQueue: { name: string; urlHint: string }[] = [];
+  private aheadActive = 0;
+  /** One below the six connections an HTTP/1.1 browser opens per host, so the
+   *  movie's own requests never wait behind the read-ahead. */
+  private static readonly AHEAD_PARALLEL = 5;
+
   constructor(private source?: BundleSource) {}
+
+  /** Same bundle name AND same directory: only then is it the same file. */
+  private static aheadKey(name: string, urlHint = ''): string {
+    const path = urlHint.split('?')[0];
+    return path.slice(0, path.lastIndexOf('/') + 1) + '\n' + name;
+  }
+
+  /**
+   * Fetch bundles the movie has announced it is going to request, in order.
+   * Only the bytes are fetched: a bundle stays unknown to `getCast` until
+   * `loadCast` asks for it, so the movie sees the same sequence, only sooner.
+   */
+  readAhead(bundles: { name: string; urlHint: string }[]): void {
+    this.aheadQueue.push(...bundles);
+    this.pumpAhead();
+  }
+
+  /** Like readAhead, but only once nothing else is being fetched. */
+  readWhenIdle(bundles: { name: string; urlHint: string }[]): void {
+    this.idleQueue.push(...bundles);
+    this.pumpIdle();
+  }
+
+  private pumpIdle(): void {
+    if (this.idleQueue.length === 0 || this.loading.size > 0 || this.aheadActive > 0 || this.aheadQueue.length > 0) return;
+    this.readAhead(this.idleQueue.splice(0));
+  }
+
+  private fetch(name: string, urlHint: string | undefined): Flight {
+    const listeners = new Set<ProgressListener>();
+    const bytes = this.source!.fetchBundle(name, (soFar, total) => {
+      this.activity++;
+      for (const listener of listeners) listener(soFar, total);
+    }, urlHint);
+    return { bytes, listeners };
+  }
+
+  private pumpAhead(): void {
+    while (this.source && this.aheadActive < BundleLoader.AHEAD_PARALLEL && this.aheadQueue.length > 0) {
+      const { name, urlHint } = this.aheadQueue.shift()!;
+      const key = BundleLoader.aheadKey(name, urlHint);
+      if (this.bundles.has(name) || this.ahead.has(key)) continue;
+      this.aheadActive++;
+      const flight = this.fetch(name, urlHint);
+      const bytes = flight.bytes.catch(() => null);
+      this.ahead.set(key, { ...flight, bytes });
+      void bytes.then(() => {
+        this.activity++;
+        this.aheadActive--;
+        this.pumpAhead();
+        this.pumpIdle();
+      });
+    }
+  }
 
   private indexFiles(data: BundleData): void {
     for (const [path, bytes] of Object.entries(data.files)) {
@@ -109,11 +185,35 @@ export async function createBundleFromBytesAsync(bytes: Uint8Array): Promise<Bun
     return cast ?? null;
   }
 
-  async loadCast(name: string, onProgress?: (soFar: number, total: number) => void, urlHint?: string): Promise<CastManifest | null> {
+  async loadCast(name: string, onProgress?: ProgressListener, urlHint?: string): Promise<CastManifest | null> {
     const existing = this.getCast(name);
     if (existing) return existing;
     if (!this.source) return null;
-    const bytes = await this.source.fetchBundle(name, onProgress, urlHint);
+    const key = BundleLoader.aheadKey(name, urlHint);
+    let load = this.loading.get(key);
+    if (!load) {
+      load = this.fetchCast(name, key, onProgress, urlHint).finally(() => {
+        this.activity++;
+        this.loading.delete(key);
+        this.pumpIdle();
+      });
+      this.loading.set(key, load);
+    }
+    return load;
+  }
+
+  private async fetchCast(name: string, key: string, onProgress?: ProgressListener, urlHint?: string): Promise<CastManifest | null> {
+    const ahead = this.ahead.get(key);
+    this.ahead.delete(key);
+    this.aheadQueue = this.aheadQueue.filter((q) => BundleLoader.aheadKey(q.name, q.urlHint) !== key);
+    if (onProgress) ahead?.listeners.add(onProgress);
+    let bytes = (await ahead?.bytes) ?? null;
+    if (!bytes) {
+      // A read-ahead that failed is not an answer: ask again, as if never tried.
+      const flight = this.fetch(name, urlHint);
+      if (onProgress) flight.listeners.add(onProgress);
+      bytes = await flight.bytes;
+    }
     if (!bytes) return null;
     const data = await createBundleFromBytesAsync(bytes);
     this.bundles.set(name, data);

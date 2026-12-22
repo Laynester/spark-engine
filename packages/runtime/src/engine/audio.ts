@@ -13,6 +13,12 @@ export function soundPlaybackRange(duration: number, startTime = 0, endTime = du
   return { startTime: start, endTime: end };
 }
 
+/** Decoded sound kept for the next play. Decoded audio is 4 bytes per sample, some
+ *  ten times the file, and every jukebox track used to stay for good. */
+const DECODED_BYTES_KEPT = 48 * 1024 * 1024;
+
+const decodedBytes = (b: AudioBuffer): number => (b.length || 0) * (b.numberOfChannels || 1) * 4;
+
 export class WebAudioPlayer {
   private ctx: AudioContext | null = null;
   private gains = new Map<number, GainNode>();
@@ -50,6 +56,9 @@ export class WebAudioPlayer {
     const key = `${name}:${raw.length}`;
     const cached = this.buffers.get(key);
     if (cached) {
+      // Most recently played last: the front is what goes first.
+      this.buffers.delete(key);
+      this.buffers.set(key, cached);
       this.start(ctx, channel, cached, opts);
       return;
     }
@@ -61,7 +70,7 @@ export class WebAudioPlayer {
       (decoded) => {
         if (this.pending.get(channel) !== token) return;
         this.pending.delete(channel);
-        this.buffers.set(key, decoded);
+        this.keep(key, decoded);
         this.start(ctx, channel, decoded, opts);
       },
       () => {
@@ -69,6 +78,17 @@ export class WebAudioPlayer {
         this.pending.delete(channel);
       },
     );
+  }
+
+  private keep(key: string, decoded: AudioBuffer): void {
+    this.buffers.set(key, decoded);
+    let total = 0;
+    for (const b of this.buffers.values()) total += decodedBytes(b);
+    for (const [oldest, b] of this.buffers) {
+      if (total <= DECODED_BYTES_KEPT || oldest === key) break;
+      this.buffers.delete(oldest);
+      total -= decodedBytes(b);
+    }
   }
 
   private start(ctx: AudioContext, channel: number, buffer: AudioBuffer, opts: SoundPlaybackOptions = {}): void {

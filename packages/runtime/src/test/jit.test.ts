@@ -460,3 +460,114 @@ test('jit: put/delete handlers do not compile (interpreter keeps them)', () => {
     assert.equal(compileHandlerBody(handler, new Set()), null, `handler ${name} must not compile`);
   }
 });
+
+test('jit: a param that collides with a script prop does not shift the params after it', () => {
+  const e = new DirectorEngine();
+  e.addScriptMember('Shift', 'parent', [
+    'property pValue',
+    'on pick me, pValue, tX, tY',
+    '  return [pValue, tX, tY]',
+    'end',
+  ].join('\n'));
+  const { script, handler } = handlerOf(e, 'Shift', 'pick');
+  const obj = e.interp.makeInstance(script);
+  const out = e.interp.callHandler(script, handler, [1, 2, 3], obj, new Set()) as LList;
+  assert.deepEqual(out.items, [1, 2, 3]);
+});
+
+/** Run a handler through production dispatch, and the same source with the
+ *  compiler bypassed, on two isolated engines. */
+function bothWays(src: string[], name: string, args: () => unknown[], instance = false) {
+  const run = (compiled: boolean) => {
+    const e = new DirectorEngine();
+    const logs: string[] = [];
+    const log = e.log.bind(e);
+    e.log = (s: string) => { logs.push(s); log(s); };
+    e.addScriptMember('Both', 'parent', src.join('\n'));
+    if (!compiled) (e.interp as unknown as { jitCompiledOf: () => null }).jitCompiledOf = () => null;
+    const { script, handler } = handlerOf(e, 'Both', name);
+    const obj = instance ? e.interp.makeInstance(script) : null;
+    const out = e.interp.callHandler(script, handler, args() as never, obj, new Set());
+    return { out, logs, delim: e.itemDelimiter(), props: obj ? [...obj.props] : [] };
+  };
+  const compiled = run(true);
+  assert.deepEqual(compiled, run(false), `${name}: compiled result equals interpreted`);
+  return compiled.out;
+}
+
+test('jit: extended mode compiles the/put/delete/chunk writes and matches the interpreter', () => {
+  const src = [
+    'property pList, pText',
+    'on parse me, tStr',
+    '  tOld = the itemDelimiter',
+    '  the itemDelimiter = "="',
+    '  tOut = []',
+    '  repeat with i = 1 to the number of items in tStr',
+    '    tOut.add(tStr.item[i])',
+    '    if i = 2 then next repeat',
+    '    put tStr.item[i] & "/" after tAcc',
+    '  end repeat',
+    '  the itemDelimiter = tOld',
+    '  return [tOut, tAcc, the itemDelimiter]',
+    'end',
+    'on puts me, tS',
+    '  put tS',
+    '  tA = [2]',
+    '  put 3 after tA',
+    '  put 1 before tA',
+    '  put "x" into tS',
+    '  put "y" before tS',
+    '  pText = "p"',
+    '  put "q" after pText',
+    '  return [tA, tS, pText]',
+    'end',
+    'on cuts tS',
+    '  delete char 1 of tS',
+    '  put "ZZ" into char 2 of tS',
+    '  put "!" after tS',
+    '  return tS',
+    'end',
+    'on theOf me, tKey',
+    '  pList = [#a: 1, #b: 2]',
+    '  tCopy = pList',
+    '  return [the count of tCopy, the pList of me, the b of tCopy]',
+    'end',
+    'on floats me, tN',
+    '  tF = 7.0',
+    '  the itemDelimiter = ";"',
+    '  put tN / 2 into tN',
+    '  return [tF / 2, tN / 2, the floatPrecision / 3]',
+    'end',
+  ];
+  const e = new DirectorEngine();
+  e.addScriptMember('Both', 'parent', src.join('\n'));
+  for (const name of ['parse', 'puts', 'cuts', 'theof', 'floats']) {
+    const { script, handler } = handlerOf(e, 'Both', name);
+    const props = new Set(script.props.map((p) => p.toLowerCase()));
+    assert.ok(compileHandlerBody(handler, props, { extended: true }), `${name} compiles in extended mode`);
+  }
+  bothWays(src, 'parse', () => ['a=b=c'], true);
+  bothWays(src, 'puts', () => ['s'], true);
+  assert.equal(bothWays(src, 'cuts', () => ['hello']), 'eZZlo!');
+  bothWays(src, 'theof', () => [new LSymbol('b')], true);
+  bothWays(src, 'floats', () => [9], true);
+});
+
+test('jit: a chunk write to a local never lands on an ancestor prop of the same name', () => {
+  const e = new DirectorEngine();
+  e.addScriptMember('Base', 'parent', ['property tText', 'on noop me', 'end'].join('\n'));
+  e.addScriptMember('Child', 'parent', [
+    'property ancestor',
+    'on edit me',
+    '  tText = "abc"',
+    '  delete char 1 of tText',
+    '  return tText',
+    'end',
+  ].join('\n'));
+  const base = e.interp.makeInstance(e.resolveScript('Base')!);
+  const { script, handler } = handlerOf(e, 'Child', 'edit');
+  const child = e.interp.makeInstance(script);
+  child.props.set('ancestor', base);
+  assert.equal(e.interp.callHandler(script, handler, [], child, new Set()), 'bc');
+  assert.equal(base.props.has('tText'), false);
+});

@@ -3,8 +3,8 @@ import { parseExpr } from './parser.js';
 import {
   asNum, colorFrom, duplicateValue, ilkOf, isTruthy, keyOf, rawKeyOf, LEMPTY, lingoAdd, lingoConcat,
   lingoDivide, lingoEquals, lingoListCompare, lingoMod, lingoMultiply, lingoNegate, lingoSubtract, resolvePropKey, toLingoString, VOID,
-  type LImage, type LList, type LMemberRef, type LObject, type LPoint, type LPropList,
-  type LRect, type LSpriteRef, type LStageRef, type LVal, type LWindowRef,
+  type LImage, type LList, type LMemberRef, type LObject, type LPropList,
+  type LSpriteRef, type LStageRef, type LVal, type LWindowRef,
   LSymbol, LCastLibRef, LList as LListClass, LPropList as LPropListClass,
   PropPairs as PropPairsClass,
   LMemberRef as LMemberRefClass, LSpriteRef as LSpriteRefClass,
@@ -50,7 +50,9 @@ export interface InterpreterHost extends MemberHost {
   getThe(head: string, chain: TheSegment[]): LVal;
   setThe(head: string, chain: TheSegment[], value: LVal): void;
   itemDelimiter(): string;
-  resolveGlobalHandler(name: string): GlobalHandlerRef | null;
+  resolveGlobalHandler(name: string, lower?: string): GlobalHandlerRef | null;
+  /** `the <head> of <subject>` with the subject already evaluated. */
+  theOf(head: string, lower: string, subject: LVal): LVal;
   resolveScript(name: string): Script | null;
   globalGet(name: string): LVal | undefined;
   globalGetLower?(key: string, name: string): LVal | undefined;
@@ -58,7 +60,7 @@ export interface InterpreterHost extends MemberHost {
   /** Lingo's JavaScript Proxy: hand a page-side call to the host page. */
   callJavaScript(call: string, data: string): void;
   go(frame: LVal): void;
-  builtin(name: string, args: LVal[], interp: Interpreter): LVal | undefined;
+  builtin(name: string, args: LVal[], interp: Interpreter, lower?: string): LVal | undefined;
   memberMethod(m: LMemberRef, name: string, args: LVal[]): LVal;
   spriteMethod(s: LSpriteRef, name: string, args: LVal[]): LVal;
   /**
@@ -88,6 +90,13 @@ const SPRITE_EVENT_NAMES = new Set([
   'mousedown', 'mouseup', 'mousemove', 'mouseenter', 'mouseleave', 'mousewithin', 'mouseupoutside',
   'keydown', 'keyup',
 ]);
+
+/** An entry of an option list (`[#shapeType: #oval, ...]`). Lingo symbols have no case. */
+function optionOf(options: LPropList | undefined, name: string): LVal | undefined {
+  if (!options) return undefined;
+  const key = resolvePropKey(options.props, name);
+  return key === undefined ? undefined : options.props.get(key);
+}
 
 export const NO_GLOBALS: ReadonlySet<string> = new Set();
 
@@ -139,9 +148,14 @@ const CHUNK_CACHE_STRINGS = 8;
 function splitLinesRaw(s: string): string[] {
   const out: string[] = [];
   let start = 0;
+  // Each separator's next position is kept until passed: re-searching both per
+  // line rescans to the END of the string for whichever one the text never
+  // uses, which is quadratic on a large CR-only (or LF-only) text.
+  let cr = s.indexOf('\r');
+  let lf = s.indexOf('\n');
   for (;;) {
-    const cr = s.indexOf('\r', start);
-    const lf = s.indexOf('\n', start);
+    if (cr >= 0 && cr < start) cr = s.indexOf('\r', start);
+    if (lf >= 0 && lf < start) lf = s.indexOf('\n', start);
     const at = cr < 0 ? lf : lf < 0 ? cr : cr < lf ? cr : lf;
     if (at < 0) break;
     out.push(s.slice(start, at));
@@ -184,6 +198,9 @@ export class Env {
   /** Fast-path local-name set for handler-local assignments (null when the
    *  handler runs with an instance or none was derived). */
   locals: Set<string> | null = null;
+  /** Set while a compiled body runs one statement through the interpreter:
+   *  `locals` are then its JS variables and win over an ancestor's props. */
+  compiled = false;
   private _vars: Map<string, LVal> | null = null;
   constructor(public parent: Env | null = null, public globals: Set<string> = new Set()) {}
 
@@ -223,6 +240,23 @@ export class Env {
 
 const MAX_LOOP_ITERATIONS = 2_000_000;
 export const MAX_CALL_DEPTH = 2500;
+
+type CompiledFn = (env: Env, args: LVal[]) => LVal | undefined;
+
+interface HandlerRt {
+  script: Script;
+  compiled: CompiledFn | null;
+  label: string;
+  globals: Set<string>;
+  /** Parameters must be mirrored into env (interpreted, or prop-colliding). */
+  bindEnv: boolean;
+}
+
+/** The colour `c` paints on `img`: a numbered one is the image's own palette entry. */
+function inkFor<C extends LColorClass | null>(img: LImageClass, c: C): C | LColorClass {
+  const entry = c?.slot !== undefined && img.depth <= 8 ? img.palette?.[c.slot] : undefined;
+  return entry ? new LColorClass(entry[0], entry[1], entry[2]) : c;
+}
 
 export class Interpreter {
   currentScript: Script | null = null;
@@ -332,45 +366,75 @@ export class Interpreter {
       this.host.warn(`call depth exceeded in #${handler.name} (script ${script.name}); trail: ${trail}`);
       return VOID;
     }
+    const rt = this.handlerRtOf(script, handler);
     this.floatEpoch++;
-    this.floatNames.clear();
-    this.callTrail.push(`#${handler.name}@${script.name}`);
+    if (this.floatNames.size > 0) this.floatNames.clear();
+    this.callTrail.push(rt.label);
     if (this.callDepth >= 100 && this.callDepth % 25 === 0) {
       this.host.warn(`DEPTH ${this.callDepth}: ${this.callTrail.slice(-8).join(' <- ')}`);
     }
     try {
-      return this.callHandlerInner(script, handler, args, instance, scriptGlobals);
+      const out = this.callHandlerInner(script, handler, args, instance, scriptGlobals, rt);
+      if (out !== VOID && out !== undefined) this.lastResult = out;
+      return out;
     } finally {
-      if (perfCallStart > 0) perfSlowCall(`#${handler.name}@${script.name}`, performance.now() - perfCallStart);
+      if (perfCallStart > 0) perfSlowCall(rt.label, performance.now() - perfCallStart);
       this.callDepth--;
       this.callTrail.pop();
     }
   }
 
-  private jitCache = new WeakMap<Handler, { fn: Function; nodes: unknown[] } | null>();
+  /** `the result`: what the last handler that returned something returned. One
+   *  that ends without a `return` leaves it alone, which is what lets the pool's
+   *  `call(#getAvailableRipple, pRipples)` / `tID = the result` skip busy ripples. */
+  lastResult: LVal = VOID;
 
-  private jitCompiledOf(script: Script, handler: Handler): { fn: Function; nodes: unknown[] } | null {
-    let entry = this.jitCache.get(handler);
+  private jitCache = new WeakMap<Handler, CompiledFn | null>();
+
+  private jitCompiledOf(script: Script, handler: Handler): CompiledFn | null {
+    const entry = this.jitCache.get(handler);
     if (entry !== undefined) return entry;
-    let result: { fn: Function; nodes: unknown[] } | null = null;
-    const compiled = compileHandlerBody(handler, this.propsLowerOf(script), { scalarTheReads: true });
+    let result: CompiledFn | null = null;
+    const compiled = compileHandlerBody(handler, this.propsLowerOf(script), { extended: true });
     if (compiled) {
       try {
-        result = {
-          fn: new Function(
-            'env', 'I', 'args', 'N', 'Ret', 'Exit', 'ExitR', 'NextR',
-            'LList', 'LPropList', 'PropPairs', 'LSym', 'LEMPTY', 'VOID',
-            'asNum', 'isTruthy', 'lingoEquals', 'lingoNegate',
-            compiled.src,
-          ),
-          nodes: compiled.nodes,
-        };
+        // The constants are bound ONCE, through an outer factory, so a call
+        // passes two arguments instead of eighteen.
+        result = new Function(
+          'I', 'N', 'Ret', 'Exit', 'ExitR', 'NextR',
+          'LList', 'LPropList', 'PropPairs', 'LSym', 'LEMPTY', 'VOID',
+          'asNum', 'isTruthy', 'lingoEquals', 'lingoNegate',
+          `return function (env, args) {${compiled.src}};`,
+        )(
+          this, compiled.nodes, ReturnSignal, ExitSignal, ExitRepeatSignal, NextRepeatSignal,
+          LListClass, LPropListClass, PropPairsClass, LSymbol, LEMPTY, VOID,
+          asNum, isTruthy, lingoEquals, lingoNegate,
+        ) as CompiledFn;
       } catch {
         result = null;
       }
     }
     this.jitCache.set(handler, result);
     return result;
+  }
+
+  private handlerRt = new WeakMap<Handler, HandlerRt>();
+
+  /** Everything a call needs to know about its handler, resolved once: this is
+   *  the single lookup on the call path (it used to be five). */
+  private handlerRtOf(script: Script, handler: Handler): HandlerRt {
+    const hit = this.handlerRt.get(handler);
+    if (hit !== undefined && hit.script === script) return hit;
+    const compiled = this.jitCompiledOf(script, handler);
+    const rt: HandlerRt = {
+      script,
+      compiled,
+      label: `#${handler.name}@${script.name}`,
+      globals: this.globalsLowerOf(script),
+      bindEnv: !compiled || this.handlerParamsPropCollide(script, handler),
+    };
+    this.handlerRt.set(handler, rt);
+    return rt;
   }
 
   private handlerParamsPropCollide(script: Script, handler: Handler): boolean {
@@ -388,13 +452,14 @@ export class Interpreter {
     args: LVal[],
     instance: LObject | null,
     scriptGlobals: ReadonlySet<string>,
+    rt: HandlerRt,
   ): LVal {
     const prevScript = this.currentScript;
     this.currentScript = script;
-    const baseGlobals = this.globalsLowerOf(script);
+    const baseGlobals = rt.globals;
     const env = new Env(null, scriptGlobals && scriptGlobals.size > 0 ? new Set([...baseGlobals, ...scriptGlobals]) : baseGlobals);
     env.me = instance;
-    const compiled = this.jitCompiledOf(script, handler);
+    const compiled = rt.compiled;
     // `args` never contains `me` — Lingo passes it implicitly — so the skip must
     // not depend on how the handler was dispatched. Compiled bodies already
     // skip it unconditionally (jit.ts Gen.run), but the interpreted path only
@@ -404,11 +469,11 @@ export class Interpreter {
     // silently emptied the parameters of any handler the JIT declines — i.e.
     // every handler containing a `the X` read/write (Furniture_Roomdimmer's
     // setState parses its furni state with `the itemDelimiter`).
-    let offset = handler.params.length > 0 && handler.params[0].toLowerCase() === 'me' ? 1 : 0;
     // Compiled bodies read their locals from V slots; only interpreter bodies
     // (and compiled ones whose params collide with script props, which never
     // get V slots) need params mirrored into env.vars.
-    if (!compiled || this.handlerParamsPropCollide(script, handler)) {
+    if (rt.bindEnv) {
+      const offset = handler.params.length > 0 && handler.params[0].toLowerCase() === 'me' ? 1 : 0;
       if (instance && offset === 1) env.setLower('me', instance);
       for (let i = offset; i < handler.params.length; i++) {
         env.setLower(handler.params[i].toLowerCase(), args[i - offset] ?? VOID);
@@ -425,12 +490,7 @@ export class Interpreter {
     this.argStack.push(args);
     try {
       if (compiled) {
-        const r = compiled.fn(
-          env, this, args, compiled.nodes,
-          ReturnSignal, ExitSignal, ExitRepeatSignal, NextRepeatSignal,
-          LListClass, LPropListClass, PropPairsClass, LSymbol, LEMPTY, VOID,
-          asNum, isTruthy, lingoEquals, lingoNegate,
-        );
+        const r = compiled(env, args);
         return r === undefined ? VOID : r;
       }
       this.execBody(handler.body, env);
@@ -485,8 +545,7 @@ export class Interpreter {
     return last;
   }
 
-  private findHandler(obj: LObject, name: string): { script: Script; handler: Handler } | null {
-    const lower = name.toLowerCase();
+  private findHandler(obj: LObject, name: string, lower = name.toLowerCase()): { script: Script; handler: Handler } | null {
     let cur: LObject | null = obj;
     let hops = 0;
     while (cur && cur.script) {
@@ -531,12 +590,11 @@ export class Interpreter {
     return undefined;
   }
 
-  callObjectHandler(obj: LObject, name: string, args: LVal[]): LVal {
-    const found = this.findHandler(obj, name);
+  callObjectHandler(obj: LObject, name: string, args: LVal[], lower = name.toLowerCase()): LVal {
+    const found = this.findHandler(obj, name, lower);
     if (found) {
       return this.callHandler(found.script, found.handler, args, obj, NO_GLOBALS);
     }
-    const lower = name.toLowerCase();
     if (lower === 'get' || lower === 'getaprop' || lower === 'getproperty') {
       const key = keyOf(args[0]);
       if (key === undefined) return VOID;
@@ -603,26 +661,12 @@ export class Interpreter {
           if (stmt.mode === 'after' || stmt.mode === 'before') {
             const cur = this.evalExpr(stmt.into, env);
             const val = this.evalExpr(stmt.value, env);
-            if (stmt.mode === 'after' && cur instanceof LListClass) {
-              const list = new LListClass([...cur.items, val]);
-              this.execAssign(stmt.into, list, env);
-              return;
-            }
-            if (stmt.mode === 'before' && cur instanceof LListClass) {
-              const list = new LListClass([val, ...cur.items]);
-              this.execAssign(stmt.into, list, env);
-              return;
-            }
-            const newVal = stmt.mode === 'after'
-              ? lingoConcat(cur) + lingoConcat(val)
-              : lingoConcat(val) + lingoConcat(cur);
-            this.execAssign(stmt.into, newVal, env);
+            this.execAssign(stmt.into, this.putCombine(stmt.mode === 'after', cur, val), env);
           } else {
             this.execAssign(stmt.into, this.evalExpr(stmt.value, env), env);
           }
         } else {
-          const out = toLingoString(this.evalExpr(stmt.value, env));
-          if (!(out.startsWith('Error:') && out.includes('Writer already exists'))) this.host.log(out);
+          this.putLog(this.evalExpr(stmt.value, env));
         }
         return;
       case 'delete':
@@ -775,31 +819,40 @@ export class Interpreter {
 
   floatEpoch = 0;
 
+  /** The statement (floatEpoch) the last float mark was made in. A mark only
+   *  counts within its own statement, so while this differs from floatEpoch no
+   *  mark is live and the map need not be consulted at all. */
+  markEpoch = -1;
+
   private floatNames = new Map<string, boolean>();
 
-  private objectFloatProps = new WeakMap<LObject, Set<string>>();
-
-  private notePropFloat(obj: LObject, name: string, isFloat: boolean): void {
-    const lower = name.toLowerCase();
-    let set = this.objectFloatProps.get(obj);
+  private notePropFloat(obj: LObject, lower: string, isFloat: boolean): void {
     if (isFloat) {
-      if (!set) {
-        set = new Set();
-        this.objectFloatProps.set(obj, set);
-      }
-      set.add(lower);
-    } else if (set) {
-      set.delete(lower);
+      if (!obj.floatProps) obj.floatProps = new Set();
+      obj.floatProps.add(lower);
+    } else if (obj.floatProps) {
+      obj.floatProps.delete(lower);
     }
   }
 
+  private setMark(v: number): void {
+    // Marks from earlier statements are dead; drop them instead of letting the
+    // map collect every integer a float expression ever produced.
+    if (this.markEpoch !== this.floatEpoch) {
+      if (this.floatMarks.size > 256) this.floatMarks.clear();
+      this.markEpoch = this.floatEpoch;
+    }
+    this.floatMarks.set(v, this.floatEpoch);
+  }
+
   markFloatValue(v: LVal): LVal {
-    if (typeof v === 'number' && Number.isInteger(v)) this.floatMarks.set(v, this.floatEpoch);
+    if (typeof v === 'number' && Number.isInteger(v)) this.setMark(v);
     return v;
   }
 
   isFloatValue(v: LVal): boolean {
-    return typeof v === 'number' && (!Number.isInteger(v) || this.floatMarks.get(v) === this.floatEpoch);
+    return typeof v === 'number' &&
+      (!Number.isInteger(v) || (this.markEpoch === this.floatEpoch && this.floatMarks.get(v) === this.floatEpoch));
   }
 
   private noteFloatAssign(target: Expr, rhs: Expr, value?: LVal): void {
@@ -857,8 +910,8 @@ export class Interpreter {
 
   markNum(v: number, isFloat: boolean): LVal {
     if (typeof v === 'number' && Number.isInteger(v)) {
-      if (isFloat) this.floatMarks.set(v, this.floatEpoch);
-      else this.floatMarks.delete(v);
+      if (isFloat) this.setMark(v);
+      else if (this.markEpoch === this.floatEpoch) this.floatMarks.delete(v);
     }
     return v;
   }
@@ -868,11 +921,11 @@ export class Interpreter {
   }
 
   notePropFloat2(obj: LVal, name: string, value: LVal): void {
-    if (obj instanceof LObjectClass) this.notePropFloat(obj, name, this.isFloatValue(value));
+    if (obj instanceof LObjectClass) this.notePropFloat(obj, name.toLowerCase(), this.isFloatValue(value));
   }
 
-  notePropFloat3(obj: LVal, name: string, value: LVal, staticFloat: boolean): void {
-    if (obj instanceof LObjectClass) this.notePropFloat(obj, name, staticFloat || this.isFloatValue(value));
+  notePropFloat3(obj: LVal, lower: string, value: LVal, staticFloat: boolean): void {
+    if (obj instanceof LObjectClass) this.notePropFloat(obj, lower, staticFloat || this.isFloatValue(value));
   }
 
   noteFloatAssign3(name: string, staticFloat: boolean): void {
@@ -885,6 +938,56 @@ export class Interpreter {
 
   evalIdentFull(expr: { kind: 'ident'; name: string }, env: Env): LVal {
     return this.evalIdent(expr, env);
+  }
+
+  /** Float-ness of an identifier operand already read into `value`. Only an
+   *  integer needs the name re-read (that re-applies a float prop's mark, which
+   *  the other operand's literal may have cleared). */
+  identIsFloat(value: LVal, lower: string, name: string, env: Env): boolean {
+    if (typeof value === 'number') {
+      if (!Number.isInteger(value)) return true;
+      if (this.isFloatValue(this.evalVar(lower, name, env))) return true;
+    }
+    return this.floatNameIs(lower);
+  }
+
+  arithAdd(l: LVal, r: LVal, float: boolean): LVal {
+    if (typeof l === 'number' && typeof r === 'number') return float ? this.markFloatValue(l + r) : l + r;
+    return this.binaryOpCore('+', l, r, float);
+  }
+
+  arithSub(l: LVal, r: LVal, float: boolean): LVal {
+    if (typeof l === 'number' && typeof r === 'number') return float ? this.markFloatValue(l - r) : l - r;
+    return this.binaryOpCore('-', l, r, float);
+  }
+
+  arithMul(l: LVal, r: LVal, float: boolean): LVal {
+    if (typeof l === 'number' && typeof r === 'number') return float ? this.markFloatValue(l * r) : l * r;
+    return this.binaryOpCore('*', l, r, float);
+  }
+
+  /** Mirror one compiled local into env ahead of an interpreted node. */
+  syncLocal(env: Env, lower: string, value: LVal, isFloat: boolean): void {
+    env.setLower(lower, value);
+    this.floatNames.set(lower, isFloat);
+  }
+
+  /** One statement of a compiled body that has no direct translation. */
+  execFallback(stmt: Stmt, locals: Set<string>, env: Env): void {
+    env.locals = locals;
+    env.compiled = true;
+    this.execStmt(stmt, env);
+  }
+
+  putLog(value: LVal): void {
+    const out = toLingoString(value);
+    if (!(out.startsWith('Error:') && out.includes('Writer already exists'))) this.host.log(out);
+  }
+
+  /** `put val after|before cur`: the new value of the target. */
+  putCombine(after: boolean | number, cur: LVal, val: LVal): LVal {
+    if (cur instanceof LListClass) return new LListClass(after ? [...cur.items, val] : [val, ...cur.items]);
+    return after ? lingoConcat(cur) + lingoConcat(val) : lingoConcat(val) + lingoConcat(cur);
   }
 
   listItemsOf(list: LVal): LVal[] {
@@ -903,7 +1006,22 @@ export class Interpreter {
     this.setIndexValue(obj, index, value);
   }
 
-  invokePropCallee(obj: LVal, name: string, argVals: LVal[]): LVal {
+  invokePropCallee(obj: LVal, name: string, argVals: LVal[], lower = name.toLowerCase()): LVal {
+    // An ordinary script object that defines the handler: nothing dispatchMethod
+    // special-cases (xtra:/sound:/timeout: hosts, me.delay/me.cancel) applies.
+    if (obj instanceof LObjectClass && !obj.isHost) {
+      let cur: LObject | null = obj;
+      let hops = 0;
+      while (cur && cur.script) {
+        const h = cur.handlers.get(lower);
+        if (h) return this.callHandler(cur.script, h, argVals, obj, NO_GLOBALS);
+        if (++hops > 32) break;
+        const anc = cur.props.get('ancestor');
+        cur = anc instanceof LObjectClass ? anc : null;
+      }
+    }
+    if (obj instanceof LListClass) return this.listMethod(obj, name, argVals, lower);
+    if (obj instanceof LPropListClass) return this.propListMethod(obj, name, argVals, lower);
     return this.dispatchMethod(obj, name, argVals);
   }
 
@@ -932,7 +1050,7 @@ export class Interpreter {
       const target = this.host.spriteBehaviorFor?.(first, name) ?? null;
       if (target) return this.callObjectHandler(target, name, argVals.slice(1));
     }
-    const global = lower === 'new' ? null : this.host.resolveGlobalHandler(name);
+    const global = lower === 'new' ? null : this.host.resolveGlobalHandler(name, lower);
     if (global) {
       const selfCall = global.script === this.currentScript;
       let instance: LObject | null = null;
@@ -947,7 +1065,7 @@ export class Interpreter {
       }
       return this.callHandler(global.script, global.handler, argVals, instance, NO_GLOBALS);
     }
-    const b = this.host.builtin(name, argVals, this);
+    const b = this.host.builtin(name, argVals, this, lower);
     if (b !== undefined) return b;
     this.host.warn(`unresolved handler/builtin: ${name}`);
     return VOID;
@@ -962,6 +1080,27 @@ export class Interpreter {
     return v;
   }
 
+  /** Assign a bare identifier: declared global, handler local, or property. */
+  assignVar(lower: string, name: string, value: LVal, env: Env): void {
+    if (env.globals.has(lower)) {
+      this.host.globalSet(name, value);
+      return;
+    }
+    // With no instance the prop-owner walk always fails, so a known
+    // handler-local assignment is exactly env.set without the walk.
+    if ((!env.me || env.compiled) && env.locals && env.locals.has(lower)) {
+      env.setLower(lower, value);
+      return;
+    }
+    const owner = this.instancePropOwnerLower(env, name, lower);
+    if (owner) {
+      owner.props.set(name, value);
+      this.notePropFloat(owner, lower, this.isFloatValue(value));
+    } else {
+      env.setLower(lower, value);
+    }
+  }
+
   private execAssign(target: Expr, value: LVal, env: Env): void {
     switch (target.kind) {
       case 'ident': {
@@ -971,23 +1110,7 @@ export class Interpreter {
           this.host.warn('cannot assign to me');
           return;
         }
-        if (env.globals.has(lower)) {
-          this.host.globalSet(name, value);
-          return;
-        }
-        // With no instance the prop-owner walk always fails, so a known
-        // handler-local assignment is exactly env.set without the walk.
-        if (!env.me && env.locals && env.locals.has(lower)) {
-          env.setLower(lower, value);
-          return;
-        }
-        const owner = this.instancePropOwnerLower(env, name, lower);
-        if (owner) {
-          owner.props.set(name, value);
-          this.notePropFloat(owner, name, this.isFloatValue(value));
-        } else {
-          env.set(name, value);
-        }
+        this.assignVar(lower, name, value, env);
         return;
       }
       case 'prop': {
@@ -1002,7 +1125,7 @@ export class Interpreter {
         }
         const obj = this.evalExpr(target.obj, env);
         this.setPropValue(obj, target.name, value);
-        if (obj instanceof LObjectClass) this.notePropFloat(obj, target.name, this.isFloatValue(value));
+        if (obj instanceof LObjectClass) this.notePropFloat(obj, target.name.toLowerCase(), this.isFloatValue(value));
         return;
       }
       case 'index': {
@@ -1048,7 +1171,7 @@ export class Interpreter {
     switch (expr.kind) {
       case 'num':
         if (expr.float) this.markFloatValue(expr.value);
-        else this.floatMarks.delete(expr.value);
+        else if (this.markEpoch === this.floatEpoch) this.floatMarks.delete(expr.value);
         return expr.value;
       case 'str':
         return expr.value;
@@ -1122,6 +1245,11 @@ export class Interpreter {
       case 'space': return ' ';
       case 'quote': return '"';
     }
+    return this.evalVar(lower, name, env);
+  }
+
+  /** Read an identifier that is not a Lingo keyword. */
+  evalVar(lower: string, name: string, env: Env): LVal {
     const local = env.getLower(lower);
     if (local !== undefined) return local;
     const global = this.host.globalGetLower ? this.host.globalGetLower(lower, name) : this.host.globalGet(name);
@@ -1136,19 +1264,14 @@ export class Interpreter {
     return VOID;
   }
 
-  private instancePropOf(env: Env, name: string): LVal | undefined {
-    return this.instancePropOfLower(env, name, name.toLowerCase());
-  }
-
   private instancePropOfLower(env: Env, name: string, lower: string): LVal | undefined {
     let cur: LObject | null = this.propChainStart(env.me) ?? env.me;
     let hops = 0;
     while (cur && cur.script) {
       if (this.propsLowerOf(cur.script).has(lower)) {
-        const v =
-          cur.props.has(name) ? cur.props.get(name) : cur.props.has(lower) ? cur.props.get(lower) : undefined;
+        const v = cur.props.get(name) ?? (cur.props.has(name) ? VOID : cur.props.get(lower));
         if (v === undefined) return VOID;
-        if (this.objectFloatProps.get(cur)?.has(lower)) return this.markFloatValue(v);
+        if (cur.floatProps?.has(lower)) return this.markFloatValue(v);
         return v;
       }
       if (++hops > 32) return undefined;
@@ -1235,7 +1358,7 @@ export class Interpreter {
         if (l === VOID || r === VOID) return 0;
         // List operands divide element-wise (Director); scalar/scalar keeps the
         // float-aware path below.
-        const listQuotient = lingoDivide(l, r);
+        const listQuotient = lingoDivide(l, r, floatArith);
         if (listQuotient !== null) return listQuotient;
         const a = asNum(l);
         const b = asNum(r);
@@ -1269,7 +1392,8 @@ export class Interpreter {
     }
   }
 
-  private compareLingo(a: LVal, b: LVal): number {
+  compareLingo(a: LVal, b: LVal): number {
+    if (typeof a === 'number' && typeof b === 'number') return a - b;
     const aNull = a === null;
     const bNull = b === null;
     const na = Number(a);
@@ -1305,7 +1429,7 @@ export class Interpreter {
     return VOID;
   }
 
-  private dispatchMethod(obj: LVal, name: string, args: LVal[]): LVal {
+  dispatchMethod(obj: LVal, name: string, args: LVal[]): LVal {
     if (obj instanceof LScriptRefClass) {
       const lower = name.toLowerCase();
       if (lower === 'new' || lower === 'construct') return this.newInstance(obj.script, args);
@@ -1405,14 +1529,16 @@ export class Interpreter {
       return VOID;
     }
     if (name.toLowerCase() === 'duplicate') return duplicateValue(obj);
+    if (obj instanceof LRectClass && /^(offset|inflate|union|intersect|map)$/i.test(name)) {
+      return this.host.builtin(name, [obj, ...args], this) ?? VOID;
+    }
     if (obj === null || obj === undefined || obj instanceof LEmptyValue) return VOID;
     this.host.warn(`method ${name} called on ${toLingoString(obj)} (unsupported)`);
     return VOID;
   }
 
 
-  private listMethod(list: LList, name: string, args: LVal[]): LVal {
-    const lower = name.toLowerCase();
+  private listMethod(list: LList, name: string, args: LVal[], lower = name.toLowerCase()): LVal {
     switch (lower) {
       case 'add':
       case 'append':
@@ -1438,10 +1564,7 @@ export class Interpreter {
         }
         return VOID;
       }
-      case 'getone': {
-        for (const item of list.items) if (lingoEquals(item, args[0] ?? VOID)) return item;
-        return 0;
-      }
+      case 'getone':
       case 'findpos':
       case 'getpos': {
         for (let i = 0; i < list.items.length; i++) {
@@ -1481,8 +1604,7 @@ export class Interpreter {
     }
   }
 
-  private propListMethod(pl: LPropList, name: string, args: LVal[]): LVal {
-    const lower = name.toLowerCase();
+  private propListMethod(pl: LPropList, name: string, args: LVal[], lower = name.toLowerCase()): LVal {
     const key = keyOf(args[0]);
     // Director: "In property lists, symbols aren't case-sensitive, but strings
     // are case-sensitive" — only #symbol lookups fold/variant-walk (U169).
@@ -1526,8 +1648,11 @@ export class Interpreter {
       case 'count':
         return pl.props.size;
       case 'getone': {
-        for (const [k, v] of pl.props) {
-          if (lingoEquals(v, args[0] ?? VOID)) return rawKeyOf(k);
+        const target = args[0] ?? VOID;
+        let i = 0;
+        for (const v of pl.props.values()) {
+          i++;
+          if (lingoEquals(v, target)) return rawKeyOf(pl.props.keyAt(i)!);
         }
         return 0;
       }
@@ -1573,7 +1698,7 @@ export class Interpreter {
     if (lower === 'fill') {
       const region = this.imageRegion(img, args);
       if (region) {
-        img.fillRect(region.x1, region.y1, region.x2, region.y2, this.imageColor(args));
+        img.fillRect(region.x1, region.y1, region.x2, region.y2, inkFor(img, this.imageColor(args)));
         this.host.imageMutated?.(img);
       }
       return img;
@@ -1582,11 +1707,11 @@ export class Interpreter {
       const region = this.imageRegion(img, args);
       if (region) {
         const props = args.find((a) => a instanceof LPropListClass) as LPropListClass | undefined;
-        const shapeV = props ? props.props.get('shapetype') : undefined;
+        const shapeV = optionOf(props, 'shapeType');
         const shape = shapeV instanceof LSymbol ? shapeV.name.toLowerCase() : toLingoString(shapeV ?? '').toLowerCase();
-        const color = props ? colorFrom(props.props.get('color') ?? VOID) : null;
-        const bg = props ? colorFrom(props.props.get('bgcolor') ?? VOID) : null;
-        const ls = props ? asNum(props.props.get('linesize') ?? 1) : 1;
+        const color = props ? inkFor(img, colorFrom(optionOf(props, 'color') ?? VOID)) : null;
+        const bg = props ? inkFor(img, colorFrom(optionOf(props, 'bgColor') ?? VOID)) : null;
+        const ls = asNum(optionOf(props, 'lineSize') ?? 1);
         if (bg) img.fillRect(region.x1, region.y1, region.x2, region.y2, bg);
         if (shape === 'oval' || shape === 'circle') {
           img.drawOval(region.x1, region.y1, region.x2, region.y2, color, ls);
@@ -1600,7 +1725,7 @@ export class Interpreter {
       return img;
     }
     if (lower === 'setpixel') {
-      const color = colorFrom(args[args.length - 1] ?? VOID);
+      const color = inkFor(img, colorFrom(args[args.length - 1] ?? VOID));
       if (args[0] instanceof LPointClass) {
         img.fillRect(args[0].locH, args[0].locV, args[0].locH + 1, args[0].locV + 1, color);
       } else {
@@ -1645,7 +1770,7 @@ export class Interpreter {
       // what makes a real photo fail `Photo Component Class::countCS` — the
       // checksum is a hash over these indices, and the server stores the hash the
       // sender computed. See engine/media.ts.
-      const stored = img.indices ? img.indices[v * w + h] : undefined;
+      const stored = img.indices && !(img.takesSlots && img.indicesStale) ? img.indices[v * w + h] : undefined;
       if (returnInteger) {
         if (stored !== undefined) return stored;
         if (img.palette && img.palette.length > 1) {
@@ -1656,6 +1781,11 @@ export class Interpreter {
         }
         return (pr << 16) | (pg << 8) | pb;
       }
+      // Art with an alpha channel stores any colour under a hole (chair backs
+      // store black). The room reads white as "nothing here" and passes the
+      // click on, so say white: otherwise the hole kept clicks aimed at the
+      // avatar seen through it.
+      if (stored === undefined && data[o + 3] === 0) return new LColorClass(255, 255, 255);
       const color = new LColorClass(pr, pg, pb);
       if (stored !== undefined) {
         color.paletteIndex = stored;
@@ -1684,34 +1814,39 @@ export class Interpreter {
       const src = srcArg instanceof LImageClass ? this.readStageImage(srcArg) : srcArg;
       if (src instanceof LImageClass && args[2] instanceof LRectClass) {
         const params = args.find((a) => a instanceof LPropListClass) as LPropListClass | undefined;
-        const ink = params ? Math.round(asNum(params.props.get('ink') ?? 0)) : 0;
+        const ink = Math.round(asNum(optionOf(params, 'ink') ?? 0));
         let blend = 255;
         let bgColor = 0xffffff;
         let bgExplicit = false;
         let foreColor = 0x000000;
         let fgExplicit = false;
         let mask: LImageClass | null = null;
+        let maskOffset: LPointClass | undefined;
         if (params) {
-          const blendV = params.props.get('blend') ?? params.props.get('Blend');
-          if (blendV !== undefined) {
-            blend = Math.max(0, Math.min(255, Math.round((asNum(blendV) * 255) / 100)));
-          }
-          const bgV = params.props.get('bgColor') ?? params.props.get('bgcolor') ?? params.props.get('BgColor');
+          // One setting on two scales: `#blend` is 0-100, `#blendLevel` 0-255
+          // (drmx2004_scripting_ref.txt:10644).
+          const blendV = optionOf(params, 'blend');
+          const levelV = optionOf(params, 'blendLevel');
+          const level = blendV !== undefined ? (asNum(blendV) * 255) / 100 : levelV !== undefined ? asNum(levelV) : 255;
+          blend = Math.max(0, Math.min(255, Math.round(level)));
+          const bgV = optionOf(params, 'bgColor');
           if (bgV !== undefined) bgExplicit = true;
           if (bgV instanceof LColorClass) {
             bgColor = (bgV.red << 16) | (bgV.green << 8) | bgV.blue;
           } else if (typeof bgV === 'number' && Number.isFinite(bgV)) {
             bgColor = bgV;
           }
-          const fgV = params.props.get('color') ?? params.props.get('Color');
+          const fgV = optionOf(params, 'color');
           if (fgV !== undefined) fgExplicit = true;
           if (fgV instanceof LColorClass) {
             foreColor = (fgV.red << 16) | (fgV.green << 8) | fgV.blue;
           } else if (typeof fgV === 'number' && Number.isFinite(fgV)) {
             foreColor = fgV;
           }
-          const maskV = params.props.get('maskImage') ?? params.props.get('maskimage') ?? params.props.get('MaskImage');
+          const maskV = optionOf(params, 'maskImage');
           if (maskV instanceof LImageClass) mask = maskV;
+          const offsetV = optionOf(params, 'maskOffset');
+          if (offsetV instanceof LPointClass) maskOffset = offsetV;
         }
         let destRect: LRectClass | null = null;
         let flipH = false;
@@ -1746,7 +1881,7 @@ export class Interpreter {
                 pts[0].locH, pts[0].locV, pts[1].locH, pts[1].locV,
                 pts[2].locH, pts[2].locV, pts[3].locH, pts[3].locV,
               ];
-              img.copyPixels(src, destRect, args[2], ink, blend, bgColor, mask, false, false, foreColor, fgExplicit, bgExplicit, undefined, quad);
+              img.copyPixels(src, destRect, args[2], ink, blend, bgColor, mask, false, false, foreColor, fgExplicit, bgExplicit, undefined, quad, maskOffset);
               this.host.imageMutated?.(img);
               return img;
             }
@@ -1766,7 +1901,7 @@ export class Interpreter {
               flipH = pts[0].locH === maxX;
               flipV = pts[0].locV === maxY;
             } else {
-              img.copyPixels(src, destRect, args[2], ink, blend, bgColor, mask, false, false, foreColor, fgExplicit, bgExplicit, { a, b, c, d, e, f });
+              img.copyPixels(src, destRect, args[2], ink, blend, bgColor, mask, false, false, foreColor, fgExplicit, bgExplicit, { a, b, c, d, e, f }, undefined, maskOffset);
               this.host.imageMutated?.(img);
               return img;
             }
@@ -1778,8 +1913,18 @@ export class Interpreter {
           this.host.warn('copyPixels: unsupported dest rect form');
           return img;
         }
-        img.copyPixels(src, destRect, args[2], ink, blend, bgColor, mask, flipH, flipV, foreColor, fgExplicit, bgExplicit);
+        img.copyPixels(src, destRect, args[2], ink, blend, bgColor, mask, flipH, flipV, foreColor, fgExplicit, bgExplicit, undefined, undefined, maskOffset);
+        // Painted over: slots taken from an earlier copy no longer apply.
+        if (img.takesSlots) img.indices = null;
         this.host.imageMutated?.(img);
+        const whole = (r: LRectClass): boolean =>
+          Math.round(r.left) === 0 && Math.round(r.top) === 0 &&
+          Math.round(r.right) === Math.round(img.width) && Math.round(r.bottom) === Math.round(img.height);
+        if (
+          ink === 0 && blend >= 255 && !mask && !fgExplicit && !bgExplicit &&
+          Math.round(src.width) === Math.round(img.width) && Math.round(src.height) === Math.round(img.height) &&
+          whole(destRect) && whole(args[2])
+        ) img.adoptSlots(src, flipH, flipV);
       }
       return img;
     }
@@ -1821,7 +1966,7 @@ export class Interpreter {
           m[i * 4 + 3] = s[i * 4 + 3] > thresh ? 255 : 0;
         }
       } else {
-        const flood = matteRegionMask(s, w, h, 0, 0, w, h, img.palette, img.indices);
+        const flood = matteRegionMask(s, w, h, 0, 0, w, h, img.palette, img.indicesStale ? null : img.indices);
         if (flood) {
           for (let i = 0; i < w * h; i++) m[i * 4 + 3] = flood[i] === 1 ? 0 : 255;
         } else {
@@ -1950,8 +2095,7 @@ export class Interpreter {
   }
 
 
-  getPropValue(obj: LVal, name: string): LVal {
-    const lower = name.toLowerCase();
+  getPropValue(obj: LVal, name: string, lower = name.toLowerCase()): LVal {
     if (obj === null || obj instanceof LEmptyValue) {
       if (lower === 'ilk') return ilkOf(obj);
       return VOID;
@@ -2019,10 +2163,13 @@ export class Interpreter {
       let hops = 0;
       while (cur) {
         if (cur.script && this.propsLowerOf(cur.script).has(lower)) {
-          const key = resolvePropKey(cur.props, name) ?? resolvePropKey(cur.props, lower);
-          const v = key === undefined ? undefined : cur.props.get(key);
+          let v = cur.props.get(name);
+          if (v === undefined) {
+            const key = resolvePropKey(cur.props, name);
+            if (key !== undefined) v = cur.props.get(key);
+          }
           if (v === undefined) return VOID;
-          if (this.objectFloatProps.get(cur)?.has(lower)) return this.markFloatValue(v);
+          if (cur.floatProps?.has(lower)) return this.markFloatValue(v);
           return v;
         }
         if (++hops > 32) break;
@@ -2032,7 +2179,7 @@ export class Interpreter {
       const stored = resolvePropKey(obj.props, name);
       if (stored !== undefined) {
         const v = obj.props.get(stored)!;
-        return this.objectFloatProps.get(obj)?.has(lower) ? this.markFloatValue(v) : v;
+        return obj.floatProps?.has(lower) ? this.markFloatValue(v) : v;
       }
       return VOID;
     }
@@ -2067,8 +2214,9 @@ export class Interpreter {
       return VOID;
     }
     return VOID;
-  }  setPropValue(obj: LVal, name: string, value: LVal): void {
-    const lower = name.toLowerCase();
+  }
+
+  setPropValue(obj: LVal, name: string, value: LVal, lower = name.toLowerCase()): void {
     if (obj === null || obj instanceof LEmptyValue) {
       return;
     }
@@ -2123,12 +2271,14 @@ export class Interpreter {
         obj.paletteRef = value;
         const target = this.host.resolvePaletteTable(value);
         if (target) {
-          if (obj.indices && obj.indices.length >= Math.max(0, Math.round(obj.width)) * Math.max(0, Math.round(obj.height))) {
+          if (obj.indices && !(obj.takesSlots && obj.indicesStale) && obj.indices.length >= Math.max(0, Math.round(obj.width)) * Math.max(0, Math.round(obj.height))) {
             obj.remapPaletteByIndices(obj.indices, target);
           } else {
             obj.remapPalette(target);
           }
-          if (!obj.palette) obj.palette = target;
+          // A 32-bit image has no colour table, and must not acquire one here:
+          // the NEXT paletteRef would read its true colours as entries of it.
+          if (!obj.palette && obj.depth <= 8) obj.palette = target;
         }
         return;
       }
@@ -2153,14 +2303,19 @@ export class Interpreter {
    *  (Director: "symbols aren't case-sensitive, but strings are" — U169). */
   private propGet(pl: LPropList, key: string | undefined, symbol = true): LVal | undefined {
     if (key === undefined) return undefined;
+    const exact = pl.props.get(key);
+    if (exact !== undefined) return exact;
     const direct = resolvePropKey(pl.props, key, symbol);
     if (direct !== undefined) return pl.props.get(direct);
-    const variants: string[] = [];
-    if (key.includes(' ')) variants.push(key.replaceAll(' ', '_'));
-    if (key.includes('_')) variants.push(key.replaceAll('_', ' '));
-    if (key.includes(' ') && key.includes('_')) variants.push(key.replaceAll(' ', '_').replaceAll('_', ' '));
-    for (const variant of variants) {
-      const vk = resolvePropKey(pl.props, variant, symbol);
+    const spaced = key.includes(' ');
+    const scored = key.includes('_');
+    if ((!spaced && !scored) || !pl.props.hasKeyLength(key.length)) return undefined;
+    if (spaced) {
+      const vk = resolvePropKey(pl.props, key.replaceAll(' ', '_'), symbol);
+      if (vk !== undefined) return pl.props.get(vk);
+    }
+    if (scored) {
+      const vk = resolvePropKey(pl.props, key.replaceAll('_', ' '), symbol);
       if (vk !== undefined) return pl.props.get(vk);
     }
     return undefined;
@@ -2182,10 +2337,7 @@ export class Interpreter {
       return obj.items[i - 1] ?? VOID;
     }
     if (obj instanceof LPropListClass) {
-      const numeric =
-        typeof index === 'number' ||
-        (index !== null && typeof index === 'object' && ilkOf(index).name === 'integer');
-      if (!numeric) {
+      if (typeof index !== 'number') {
         const key = keyOf(index);
         const hit = this.propGet(obj, key, index instanceof LSymbol);
         if (hit !== undefined) return hit;
@@ -2205,7 +2357,7 @@ export class Interpreter {
       if (value !== undefined) return value;
       const key = keyOf(index);
       if (key !== undefined) {
-        const hit = this.propGet(obj, key, index instanceof LSymbol);
+        const hit = this.propGet(obj, key, false);
         if (hit !== undefined) return hit;
       }
       return VOID;
@@ -2240,7 +2392,7 @@ export class Interpreter {
       return;
     }
     if (obj instanceof LPropListClass) {
-      if (typeof index === 'number' || (index !== null && typeof index === 'object' && ilkOf(index).name === 'integer')) {
+      if (typeof index === 'number') {
         const i = Math.round(asNum(index));
         if (i >= 1 && i <= obj.props.size) obj.setAt(i, value);
         return;

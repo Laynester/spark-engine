@@ -7,7 +7,7 @@ export type { ReclaimReport } from './legacy/reclaim.js';
 export { DirectorEngine } from './engine/engine.js';
 export type { StageAdapter, ChannelVisual, MemberHostApi } from './engine/engine.js';
 export { Channel } from './engine/sprites.js';
-export { Member, CastLib, readPngSize, parsePalette } from './engine/members.js';
+export { Member, CastLib, readPngSize, parsePalette, parsePaletteBytes } from './engine/members.js';
 export { BundleLoader, createBundleFromZipBytes } from './bundle/loader.js';
 export type { BundleData, BundleSource } from './bundle/loader.js';
 export type {
@@ -18,7 +18,7 @@ export { Interpreter, Env, ReturnSignal, ExitSignal } from './lingo/interpreter.
 export type { InterpreterHost, GlobalHandlerRef } from './lingo/interpreter.js';
 export { parseLingo, parseExpr, Parser, inferScriptType } from './lingo/parser.js';
 export { encodeScript, decodeScript } from './lingo/bytecode.js';
-export { decodeImage, decodePix8, isPix8 } from './engine/pix8.js';
+export { decodeImage, decodePix8, encodePix8, isPix8, isTruecolorPix8, PIX8_TRUECOLOR } from './engine/pix8.js';
 export { decodePng } from './engine/png.js';
 export { tokenize, LingoSyntaxError } from './lingo/tokenizer.js';
 export type { Token } from './lingo/tokenizer.js';
